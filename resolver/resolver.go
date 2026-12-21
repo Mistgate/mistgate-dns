@@ -94,7 +94,7 @@ func New(opts Options) *Resolver {
 	r.dohs = make(map[string]*http.Client)
 	for _, up := range append(append([]string(nil), opts.Upstreams...), opts.Fallback...) {
 		if u, err := url.Parse(up); err == nil && u.Scheme == "https" {
-			r.dohs[up] = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: &http.Transport{Proxy: nil, DialContext: opts.Dial, ForceAttemptHTTP2: true, MaxIdleConnsPerHost: 4, IdleConnTimeout: 90 * time.Second,
+			r.dohs[u.String()] = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: &http.Transport{Proxy: nil, DialContext: opts.Dial, ForceAttemptHTTP2: true, MaxIdleConnsPerHost: 4, IdleConnTimeout: 90 * time.Second,
 				TLSClientConfig: &tls.Config{ServerName: u.Hostname(), RootCAs: opts.RootCAs, MinVersion: tls.VersionTLS12}}}
 		}
 	}
