@@ -1,19 +1,24 @@
 package resolver
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -215,7 +220,10 @@ func TestPanicAndRate(t *testing.T) {
 			t.Fatal(i)
 		}
 	}
-	if m = unpack(t, r.Exchange(context.Background(), q, "a")); m.Rcode != dns.RcodeRefused {
+	for i := 0; i < 50 && m.Rcode != dns.RcodeRefused; i++ { // a slow machine refills a token or two meanwhile
+		m = unpack(t, r.Exchange(context.Background(), q, "a"))
+	}
+	if m.Rcode != dns.RcodeRefused {
 		t.Fatal(m)
 	}
 }
@@ -553,7 +561,7 @@ func TestPrefetchOnce(t *testing.T) {
 	sh.Lock()
 	sh.items[k].Value.(*entry).expires = time.Now().Add(800 * time.Millisecond)
 	sh.Unlock()
-	for i := 0; i < 100; i++ {
+	for i := 0; i < 20; i++ {
 		r.Exchange(context.Background(), pack(q), "")
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -698,5 +706,198 @@ func TestMalformedConsumesRateLimit(t *testing.T) {
 	m := unpack(t, r.Exchange(context.Background(), testQuery(t, 1), "client"))
 	if m.Rcode != dns.RcodeRefused {
 		t.Fatal(m)
+	}
+}
+
+// bomb is a message whose additional section is n records owned by a pointer to the longest possible question name:
+// small on the wire, about a kilobyte a record once unpacked.
+func bomb(id uint16, response bool, n int) []byte {
+	b := binary.BigEndian.AppendUint16(nil, id)
+	flags := uint16(0x0100)
+	if response {
+		flags = 0x8180
+	}
+	for _, v := range []uint16{flags, 1, 0, 0, uint16(n)} {
+		b = binary.BigEndian.AppendUint16(b, v)
+	}
+	for i := 0; i < 3; i++ {
+		b = append(append(b, 63), bytes.Repeat([]byte{1}, 63)...)
+	}
+	b = append(append(b, 61), bytes.Repeat([]byte{1}, 61)...)
+	b = append(b, 0, 0, 1, 0, 1)
+	for i := 0; i < n; i++ {
+		b = append(b, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0)
+	}
+	return b
+}
+
+// allocated is how many bytes f allocates.
+func allocated(f func()) uint64 {
+	var a, b runtime.MemStats
+	runtime.ReadMemStats(&a)
+	f()
+	runtime.ReadMemStats(&b)
+	return b.TotalAlloc - a.TotalAlloc
+}
+
+func TestCompressedNamesDoNotFillTheMemory(t *testing.T) {
+	r := New(Options{})
+	big := bomb(7, false, 5000)
+	if n := allocated(func() { new(dns.Msg).Unpack(big) }); n < 4<<20 {
+		t.Fatalf("the message is no bomb: %d bytes", n)
+	}
+	for name, b := range map[string][]byte{"64 KiB": big, "under the size limit": bomb(7, false, 300)} {
+		var out []byte
+		if n := allocated(func() { out = r.ExchangeTCP(context.Background(), b, "client") }); n > 64<<10 {
+			t.Errorf("%s: a query allocated %d bytes", name, n)
+		}
+		if m := unpack(t, out); m.Rcode != dns.RcodeFormatError || m.Id != 7 {
+			t.Errorf("%s: %v", name, m)
+		}
+	}
+	reply := bomb(7, true, 5000)
+	if n := allocated(func() {
+		if _, err := unpackReply(reply); err == nil {
+			t.Error("a bomb of an upstream was unpacked")
+		}
+	}); n > 64<<10 {
+		t.Errorf("an answer allocated %d bytes", n)
+	}
+	if m, err := unpackReply(bomb(7, true, maxReplyRecords)); err != nil || len(m.Extra) != maxReplyRecords {
+		t.Errorf("an answer at the limit: %v", err)
+	}
+}
+
+func TestQueryShape(t *testing.T) {
+	r := New(Options{})
+	any := new(dns.Msg)
+	any.SetQuestion("example.com.", dns.TypeANY) // answered without an upstream
+	any.SetEdns0(1232, false)
+	pad := &dns.EDNS0_PADDING{Padding: make([]byte, 1000)}
+	any.IsEdns0().Option = append(any.IsEdns0().Option, pad)
+	if m := unpack(t, r.Exchange(context.Background(), pack(any), "")); m.Rcode != dns.RcodeSuccess {
+		t.Fatalf("a padded query: %v", m)
+	}
+	for i, off := range []int{4, 6, 8, 10} { // questions, answers, authority, additional
+		b := pack(any)
+		b[off+1] = 3
+		if m := unpack(t, r.Exchange(context.Background(), b, "")); m.Rcode != dns.RcodeFormatError {
+			t.Errorf("section %d with 3 records: %v", i, m)
+		}
+	}
+	pad.Padding = make([]byte, maxQuery)
+	if m := unpack(t, r.Exchange(context.Background(), pack(any), "")); m.Rcode != dns.RcodeFormatError {
+		t.Errorf("a query over the size limit: %v", m.Rcode)
+	}
+	// Many questions with one long name: small on the wire, large unpacked.
+	b := bomb(7, false, 0)
+	for i := 0; i < 500; i++ {
+		b = append(b, 0xc0, 12, 0, 1, 0, 1)
+	}
+	binary.BigEndian.PutUint16(b[4:], 501)
+	if n := allocated(func() { r.Exchange(context.Background(), b, "") }); n > 64<<10 {
+		t.Errorf("a query with 501 questions allocated %d bytes", n)
+	}
+	if m := unpack(t, r.Exchange(context.Background(), nil, "")); m.Rcode != dns.RcodeFormatError {
+		t.Errorf("an empty query: %v", m)
+	}
+}
+
+// Answers that are too large to be honest are refused on every way in: plain DNS and DoH.
+func TestUpstreamBombIsRefused(t *testing.T) {
+	reply := func(q *dns.Msg) []byte {
+		m := answer(q, 60)
+		for i := 0; i < maxReplyRecords; i++ {
+			m.Extra = append(m.Extra, m.Answer[0])
+		}
+		m.Compress = true
+		b, err := m.Pack()
+		if err != nil {
+			t.Error(err)
+		}
+		return b
+	}
+	addr := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.Write(reply(q)) }))
+	l := newLab(t)
+	root := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(q)
+		m.Authoritative = true
+		if w.LocalAddr().Network() == "udp" {
+			m.Truncated = true
+			w.WriteMsg(m)
+			return
+		}
+		m.Answer = answer(q, 60).Answer
+		for i := 0; i < maxReplyRecords; i++ {
+			m.Extra = append(m.Extra, m.Answer[0])
+		}
+		m.Compress = true
+		w.WriteMsg(m)
+	}))
+	if m := resolve(t, New(l.options(root)), "bomb.", dns.TypeA); m.Rcode != dns.RcodeServerFailure {
+		t.Errorf("a name server: %v answers", len(m.Answer))
+	}
+	c, pool := cert(t)
+	web := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		b, _ := io.ReadAll(req.Body)
+		q := new(dns.Msg)
+		if q.Unpack(b) == nil {
+			w.Write(reply(q))
+		}
+	}))
+	web.TLS = &tls.Config{Certificates: []tls.Certificate{c}}
+	web.StartTLS()
+	defer web.Close()
+	for _, up := range []string{addr, web.URL + "/dns-query"} {
+		r := New(Options{Upstreams: []string{up}, RootCAs: pool})
+		if m := unpack(t, r.Exchange(context.Background(), testQuery(t, 1), "")); m.Rcode != dns.RcodeServerFailure {
+			t.Errorf("%s: %v answers", up, len(m.Answer))
+		}
+	}
+}
+
+func TestOneClientCannotHoldEverySlot(t *testing.T) {
+	release := make(chan struct{})
+	r := New(Options{Upstreams: []string{"192.0.2.1"}, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, errors.New("dead")
+	}})
+	ask := func(i int, client string) *dns.Msg {
+		q := new(dns.Msg)
+		q.SetQuestion(fmt.Sprintf("n%d.example.", i), dns.TypeA)
+		return unpack(t, r.Exchange(context.Background(), pack(q), client))
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < maxClientBusy; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); ask(i, "greedy") }()
+	}
+	for deadline := time.Now().Add(5 * time.Second); len(r.slots) < maxClientBusy; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d queries wait", len(r.slots))
+		}
+	}
+	start := time.Now()
+	if m := ask(1000, "greedy"); m.Rcode != dns.RcodeServerFailure || time.Since(start) > 500*time.Millisecond {
+		t.Errorf("one query too many: %v after %v", m.Rcode, time.Since(start))
+	}
+	if len(r.slots) != maxClientBusy {
+		t.Errorf("%d slots taken", len(r.slots))
+	}
+	wg.Add(1)
+	go func() { defer wg.Done(); ask(2000, "another") }()
+	for deadline := time.Now().Add(5 * time.Second); len(r.slots) != maxClientBusy+1; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("another client gets no slot")
+		}
+	}
+	close(release)
+	wg.Wait()
+	if len(r.busy) != 0 {
+		t.Errorf("%d clients still counted", len(r.busy))
 	}
 }

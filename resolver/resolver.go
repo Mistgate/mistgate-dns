@@ -69,6 +69,7 @@ type Resolver struct {
 	opts      Options
 	shards    [16]shard
 	buckets   map[[32]byte]bucket
+	busy      map[[32]byte]int // queries of each client that wait for an upstream, under bucketMu
 	bucketMu  sync.Mutex
 	lastSweep time.Time
 	flights   map[[32]byte]*flight
@@ -86,7 +87,7 @@ func New(opts Options) *Resolver {
 	if opts.Dial == nil {
 		opts.Dial = (&net.Dialer{}).DialContext
 	}
-	r := &Resolver{opts: opts, buckets: make(map[[32]byte]bucket), flights: make(map[[32]byte]*flight), slots: make(chan struct{}, 512)}
+	r := &Resolver{opts: opts, buckets: make(map[[32]byte]bucket), busy: make(map[[32]byte]int), flights: make(map[[32]byte]*flight), slots: make(chan struct{}, 512)}
 	r.rec = newRecursor(&r.opts)
 	if opts.CacheBytes < 0 {
 		opts.CacheBytes = 0
@@ -153,6 +154,73 @@ func (r *Resolver) allow(client string) bool {
 
 const maxBuckets = 16384
 
+// maxClientBusy is how many queries of one client may wait for an upstream at once: the slots are shared by everyone, and
+// a client asking for dead names would hold them all.
+const maxClientBusy = 64
+
+// enter counts a query of client that is about to wait for an upstream; leave takes it back.
+func (r *Resolver) enter(client string) bool {
+	if client == "" {
+		return true
+	}
+	key := sha256.Sum256([]byte(client))
+	r.bucketMu.Lock()
+	defer r.bucketMu.Unlock()
+	if r.busy[key] >= maxClientBusy {
+		return false
+	}
+	r.busy[key]++
+	return true
+}
+
+func (r *Resolver) leave(client string) {
+	if client == "" {
+		return
+	}
+	key := sha256.Sum256([]byte(client))
+	r.bucketMu.Lock()
+	defer r.bucketMu.Unlock()
+	if r.busy[key]--; r.busy[key] <= 0 {
+		delete(r.busy, key)
+	}
+}
+
+// Compressed names make a small message huge once it is unpacked: 64 KiB of two-byte pointers to one long name become
+// several megabytes. So the size and the record counts of the header are looked at first.
+const (
+	maxQuery        = 4096
+	maxReplyRecords = 400
+)
+
+// plausibleQuery says whether a client's message can be a query: one question, no answers, at most OPT and TSIG besides.
+func plausibleQuery(b []byte) bool {
+	return len(b) >= 12 && len(b) <= maxQuery &&
+		binary.BigEndian.Uint16(b[4:]) == 1 && binary.BigEndian.Uint16(b[6:]) == 0 &&
+		binary.BigEndian.Uint16(b[8:]) == 0 && binary.BigEndian.Uint16(b[10:]) <= 2
+}
+
+// unpackReply unpacks an upstream's message unless it holds more records than an honest answer does.
+func unpackReply(b []byte) (*dns.Msg, error) {
+	if len(b) < 12 {
+		return nil, errors.New("short DNS message")
+	}
+	if n := int(binary.BigEndian.Uint16(b[6:])) + int(binary.BigEndian.Uint16(b[8:])) + int(binary.BigEndian.Uint16(b[10:])); n > maxReplyRecords {
+		return nil, errors.New("too many records in a DNS message")
+	}
+	m := new(dns.Msg)
+	return m, m.Unpack(b)
+}
+
+func readReply(c *dns.Conn) (*dns.Msg, error) {
+	b, err := c.ReadMsgHeader(nil)
+	if err != nil {
+		return nil, err
+	}
+	return unpackReply(b)
+}
+
+var errClientBusy = errors.New("too many queries of this client wait for an upstream")
+
 // staleAfter is how long a client waits for a fresh answer before a stale one is served (RFC 8767 suggests 1.8 s).
 var staleAfter = 1800 * time.Millisecond
 
@@ -196,6 +264,13 @@ func (r *Resolver) exchange(ctx context.Context, wire []byte, client string, tcp
 		}
 	}()
 	allowed := r.allow(client)
+	if !plausibleQuery(wire) {
+		m := response(nil, dns.RcodeFormatError)
+		if len(wire) >= 2 {
+			m.Id = binary.BigEndian.Uint16(wire)
+		}
+		return pack(m)
+	}
 	if err := q.Unpack(wire); err != nil || q.Response || len(q.Question) != 1 {
 		return pack(response(&q, dns.RcodeFormatError))
 	}
@@ -236,7 +311,13 @@ func (r *Resolver) exchange(ctx context.Context, wire []byte, client string, tcp
 				go r.prefetch(key, q.Copy())
 			}
 		} else {
-			b, err := r.resolveWait(ctx, key, q.Copy(), state == 2)
+			b, err := []byte(nil), errClientBusy
+			if r.enter(client) {
+				func() {
+					defer r.leave(client)
+					b, err = r.resolveWait(ctx, key, q.Copy(), state == 2)
+				}()
+			}
 			if err != nil {
 				if state == 2 {
 					ans = cached
@@ -715,7 +796,7 @@ func (r *Resolver) dnsExchange(ctx context.Context, network, addr, host string, 
 		return nil, err
 	}
 	for {
-		m, err := dc.ReadMsg()
+		m, err := readReply(dc)
 		if err != nil {
 			return nil, err
 		}
@@ -758,8 +839,8 @@ func (r *Resolver) doh(ctx context.Context, u *url.URL, q *dns.Msg) (*dns.Msg, e
 	if err != nil || len(b) > 65535 {
 		return nil, errors.New("invalid HTTP response")
 	}
-	m := new(dns.Msg)
-	if m.Unpack(b) != nil || !valid(q, m) {
+	m, err := unpackReply(b)
+	if err != nil || !valid(q, m) {
 		return nil, errors.New("invalid DNS response")
 	}
 	return m, nil
