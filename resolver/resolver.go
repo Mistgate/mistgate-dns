@@ -43,6 +43,7 @@ type counters struct {
 	queries, hits, stale, nxdomain, servfail, refused, upstreamErrors, panics, recursions, fallbacks atomic.Uint64
 }
 type entry struct {
+	servfail        bool
 	key             [32]byte
 	wire            []byte
 	stored, expires time.Time
@@ -299,7 +300,7 @@ func (r *Resolver) get(k [32]byte) (*dns.Msg, int) {
 	}
 	v := e.Value.(*entry)
 	now := time.Now()
-	if now.After(v.expires.Add(24 * time.Hour)) {
+	if now.After(v.expires.Add(24*time.Hour)) || (v.servfail && !now.Before(v.expires)) {
 		s.lru.Remove(e)
 		delete(s.items, k)
 		s.size -= len(v.wire)
@@ -337,7 +338,7 @@ func (r *Resolver) prefetchDue(k [32]byte) bool {
 	}
 	v := e.Value.(*entry)
 	window := max(v.ttl/10, time.Second)
-	if v.prefetching || time.Until(v.expires) > window {
+	if v.servfail || v.prefetching || time.Until(v.expires) > window {
 		return false
 	}
 	v.prefetching = true
@@ -363,7 +364,7 @@ func setTTL(m *dns.Msg, ttl uint32) {
 	}
 }
 func (r *Resolver) put(k [32]byte, m *dns.Msg) {
-	if m.Truncated || (m.Rcode != dns.RcodeSuccess && m.Rcode != dns.RcodeNameError) {
+	if m.Truncated || (m.Rcode != dns.RcodeSuccess && m.Rcode != dns.RcodeNameError && m.Rcode != dns.RcodeServerFailure) {
 		return
 	}
 	ttl := uint32(86400)
@@ -397,8 +398,11 @@ func (r *Resolver) put(k [32]byte, m *dns.Msg) {
 			}
 		}
 	}
-	if (m.Rcode == dns.RcodeNameError || !hasAnswer) && !hasSOA(m) {
+	if m.Rcode != dns.RcodeServerFailure && (m.Rcode == dns.RcodeNameError || !hasAnswer) && !hasSOA(m) {
 		return
+	}
+	if m.Rcode == dns.RcodeServerFailure {
+		ttl, found = 5, true
 	}
 	if !found || ttl == 0 {
 		return
@@ -428,7 +432,7 @@ func (r *Resolver) put(k [32]byte, m *dns.Msg) {
 		delete(s.items, k)
 	}
 	now := time.Now()
-	v := &entry{key: k, wire: b, stored: now, expires: now.Add(time.Duration(ttl) * time.Second), ttl: time.Duration(ttl) * time.Second}
+	v := &entry{key: k, wire: b, stored: now, expires: now.Add(time.Duration(ttl) * time.Second), ttl: time.Duration(ttl) * time.Second, servfail: m.Rcode == dns.RcodeServerFailure}
 	s.items[k] = s.lru.PushFront(v)
 	s.size += len(b)
 	for s.size > s.limit {
@@ -515,7 +519,12 @@ func (r *Resolver) resolve(ctx context.Context, k [32]byte, q *dns.Msg, prefetch
 		m, f.err = r.recursive(ctx, q)
 	}
 	if f.err != nil {
-		return nil, f.err
+		// Cache the failure briefly only when nothing better is stored: a prefetch or a stale entry keeps its answer.
+		if _, state := r.get(k); prefetch || state != 0 {
+			return nil, f.err
+		}
+		m = response(q, dns.RcodeServerFailure)
+		f.err = nil
 	}
 	r.put(k, m)
 	f.wire = pack(m)
