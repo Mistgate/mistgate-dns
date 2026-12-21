@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -295,6 +296,11 @@ func TestEncrypted(t *testing.T) {
 	r = New(Options{Upstreams: []string{web.URL + "/dns-query"}, RootCAs: pool})
 	if m := unpack(t, r.Exchange(context.Background(), testQuery(t, 1), "a")); len(m.Answer) != 1 {
 		t.Fatal(m)
+	}
+	// The same DoH server as the fallback of a recursion whose only root is dead.
+	r = New(Options{Roots: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:1")}, Fallback: []string{web.URL + "/dns-query"}, RootCAs: pool, CacheBytes: 65536})
+	if m := unpack(t, r.Exchange(context.Background(), testQuery(t, 2), "a")); len(m.Answer) != 1 || r.Stats().Fallbacks == 0 {
+		t.Fatalf("DoH fallback: %v", m)
 	}
 }
 
