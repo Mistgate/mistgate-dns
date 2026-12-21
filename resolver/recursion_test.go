@@ -136,6 +136,7 @@ type nsGlue struct {
 // fakeZone is a small authoritative server: exact records, delegations with
 // glue, and optional injected (poison) records.
 type fakeZone struct {
+	mu       sync.Mutex // a test may change the zone while a late query from the resolver is still served
 	origin   string
 	records  map[string][]dns.RR
 	children map[string][]dns.RR
@@ -219,6 +220,8 @@ func (z *fakeZone) match(name string) string {
 }
 
 func (z *fakeZone) ServeDNS(w dns.ResponseWriter, q *dns.Msg) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
 	m := new(dns.Msg)
 	m.SetReply(q)
 	m.Authoritative = true
@@ -1295,10 +1298,10 @@ func TestRecursionDelegationExpiryBoundedByGlue(t *testing.T) {
 		Hdr: dns.RR_Header{Name: "child.test.", Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 300},
 		Ns:  "ns.child.test.",
 	}}
-	testZone.glue["child.test."] = []dns.RR{&dns.A{
+	testZone.setGlue("child.test.", &dns.A{
 		Hdr: dns.RR_Header{Name: "ns.child.test.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 5},
 		A:   net.ParseIP(oldIP),
-	}}
+	})
 
 	oldZone := newZone("child.test.")
 	oldZone.a("a.child.test.", "192.0.2.10", 300)
@@ -1319,10 +1322,10 @@ func TestRecursionDelegationExpiryBoundedByGlue(t *testing.T) {
 	if m := resolve(t, r, "a.child.test.", dns.TypeA); !hasA(m, "a.child.test.", "192.0.2.10") {
 		t.Fatalf("first query: %v", m)
 	}
-	testZone.glue["child.test."] = []dns.RR{&dns.A{
+	testZone.setGlue("child.test.", &dns.A{
 		Hdr: dns.RR_Header{Name: "ns.child.test.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 5},
 		A:   net.ParseIP(newIP),
-	}}
+	})
 	now = base.Add(6 * time.Second)
 	if m := resolve(t, r, "b.child.test.", dns.TypeA); !hasA(m, "b.child.test.", "192.0.2.20") || hasA(m, "b.child.test.", "192.0.2.10") {
 		t.Fatalf("stale glue used after its TTL: %v", m)
@@ -1410,4 +1413,11 @@ func TestRecursionAllDownProbe(t *testing.T) {
 	if m := resolve(t, r, "www.down.test.", dns.TypeA); !hasA(m, "www.down.test.", "192.0.2.61") {
 		t.Fatalf("probe of an all-down zone: %v", m)
 	}
+}
+
+// setGlue replaces the glue of a delegation while the zone is being served.
+func (z *fakeZone) setGlue(child string, rrs ...dns.RR) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	z.glue[child] = rrs
 }
