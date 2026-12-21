@@ -496,7 +496,7 @@ func (w *walker) query(server netip.AddrPort, network, name string, qtype, qclas
 		return nil, err
 	}
 	for {
-		m, err := dc.ReadMsg()
+		m, err := readReply(dc)
 		if err != nil {
 			return nil, err
 		}
