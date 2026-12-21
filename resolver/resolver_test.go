@@ -798,6 +798,9 @@ func TestQueryShape(t *testing.T) {
 	if n := allocated(func() { r.Exchange(context.Background(), b, "") }); n > 64<<10 {
 		t.Errorf("a query with 501 questions allocated %d bytes", n)
 	}
+	if n := allocated(func() { unpackReply(b) }); n > 64<<10 {
+		t.Errorf("an answer with 501 questions allocated %d bytes", n)
+	}
 	if m := unpack(t, r.Exchange(context.Background(), nil, "")); m.Rcode != dns.RcodeFormatError {
 		t.Errorf("an empty query: %v", m)
 	}

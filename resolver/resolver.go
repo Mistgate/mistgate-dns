@@ -204,7 +204,8 @@ func unpackReply(b []byte) (*dns.Msg, error) {
 	if len(b) < 12 {
 		return nil, errors.New("short DNS message")
 	}
-	if n := int(binary.BigEndian.Uint16(b[6:])) + int(binary.BigEndian.Uint16(b[8:])) + int(binary.BigEndian.Uint16(b[10:])); n > maxReplyRecords {
+	if binary.BigEndian.Uint16(b[4:]) > 1 ||
+		int(binary.BigEndian.Uint16(b[6:]))+int(binary.BigEndian.Uint16(b[8:]))+int(binary.BigEndian.Uint16(b[10:])) > maxReplyRecords {
 		return nil, errors.New("too many records in a DNS message")
 	}
 	m := new(dns.Msg)
