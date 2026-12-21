@@ -69,6 +69,7 @@ type recursor struct {
 	mu          sync.Mutex
 	delegations map[string]*delegation
 	down        map[string]time.Time
+	badZone     *expiryMap // servers that failed for a zone
 	noCase      *expiryMap // servers that do not echo the 0x20 question case
 	rtt         *rttTable  // smoothed RTT per server
 	breaker     *breaker   // skips recursion while it keeps failing
@@ -96,6 +97,7 @@ func newRecursor(opts *Options) *recursor {
 		delegations: make(map[string]*delegation),
 		down:        make(map[string]time.Time),
 		noCase:      newExpiryMap(stateMax),
+		badZone:     newExpiryMap(stateMax),
 		rtt:         newRTTTable(stateMax),
 		breaker:     new(breaker),
 	}
@@ -189,11 +191,12 @@ func (rc *recursor) markDown(a netip.AddrPort) {
 
 // walker is the state of one client query: the budget and the context.
 type walker struct {
-	r    *Resolver
-	rc   *recursor
-	ctx  context.Context
-	left int
-	qmin int // minimised queries spent by this lookup
+	r           *Resolver
+	rc          *recursor
+	ctx         context.Context
+	left        int
+	qmin        int // minimised queries spent by this lookup
+	nsResolving map[string]bool
 }
 
 func (r *Resolver) recurse(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
@@ -284,7 +287,7 @@ func (w *walker) iterate(name string, qtype, qclass uint16, depth int) (*dns.Msg
 			return &dns.Msg{
 				MsgHdr: dns.MsgHdr{Response: true, Rcode: dns.RcodeSuccess},
 				Answer: ans,
-				Ns:     soaRecords(resp.Ns, zone),
+				Ns:     soaRecords(resp.Ns, zone, name),
 			}, nil
 		}
 		if ns, child := referral(resp, zone, name); len(ns) > 0 {
@@ -330,7 +333,17 @@ func (w *walker) ask(zone string, servers []netip.AddrPort, name string, qtype, 
 	if len(up) == 0 {
 		up = servers // every server of the zone timed out recently: probe them anyway, or the zone stays dead
 	}
-	up = w.rc.order(up)
+	// A server that refused or was lame for this zone goes last, not out: it may still answer other names,
+	// and it is the only way left when the others fail too.
+	var good, bad []netip.AddrPort
+	for _, s := range up {
+		if w.rc.badZone.live(strings.ToLower(zone)+"|"+s.String(), time.Now()) {
+			bad = append(bad, s)
+		} else {
+			good = append(good, s)
+		}
+	}
+	up = append(w.rc.order(good), w.rc.order(bad)...)
 	for _, s := range up {
 		if w.left <= 0 {
 			return nil, errBudget
@@ -349,13 +362,16 @@ func (w *walker) ask(zone string, servers []netip.AddrPort, name string, qtype, 
 			last = err
 			continue
 		}
-		w.rc.observe(s, time.Since(start))
 		if m.Rcode == dns.RcodeRefused || m.Rcode == dns.RcodeServerFailure || m.Rcode == dns.RcodeNotImplemented || m.Rcode == dns.RcodeFormatError {
+			w.rc.badZone.set(strings.ToLower(zone)+"|"+s.String(), time.Now().Add(5*time.Minute))
+			w.rc.observe(s, 2*recursionTimeout)
 			lastRcode = &serverRcode{rcode: m.Rcode}
 			last = lastRcode
 			continue
 		}
 		if lame(m, zone, name) {
+			w.rc.badZone.set(strings.ToLower(zone)+"|"+s.String(), time.Now().Add(5*time.Minute))
+			w.rc.observe(s, 2*recursionTimeout)
 			last = fmt.Errorf("lame server %s", s)
 			continue
 		}
@@ -363,6 +379,7 @@ func (w *walker) ask(zone string, servers []netip.AddrPort, name string, qtype, 
 			last = fmt.Errorf("bad bailiwick from %s", s)
 			continue
 		}
+		w.rc.observe(s, time.Since(start))
 		return m, nil
 	}
 	if lastRcode != nil {
@@ -495,6 +512,33 @@ func (w *walker) query(server netip.AddrPort, network, name string, qtype, qclas
 	}
 }
 
+// globalV6 is the only IPv6 space name servers live in; it leaves out site-local, NAT64 and IPv4-compatible forms.
+var globalV6 = netip.MustParsePrefix("2000::/3")
+
+var blockedNSPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("2001:db8::/32"),
+}
+
+func (r *Resolver) allowedNS(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if ip.Is4() && ip.IsLoopback() && r.opts.labPort != nil {
+		return true
+	}
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || (ip.Is6() && !globalV6.Contains(ip)) {
+		return false
+	}
+	for _, prefix := range blockedNSPrefixes {
+		if prefix.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
 // delegate records a referral and returns the servers to query next. Glue is used only when its owner is inside
 // the zone of the server that sent it (its bailiwick, as Unbound scrubs it); otherwise the NS names are resolved
 // through recursion.
@@ -537,13 +581,13 @@ func (w *walker) delegate(zone, child string, ns []dns.RR, resp *dns.Msg, depth 
 		}
 		switch a := rr.(type) {
 		case *dns.A:
-			if ip, ok := netip.AddrFromSlice(a.A); ok {
+			if ip, ok := netip.AddrFromSlice(a.A); ok && w.r.allowedNS(ip) {
 				g.addrs = append(g.addrs, ip.Unmap())
 			}
 		case *dns.AAAA:
 			if w.r.opts.IPv6 {
-				if ip, ok := netip.AddrFromSlice(a.AAAA); ok {
-					g.addrs = append(g.addrs, ip)
+				if ip, ok := netip.AddrFromSlice(a.AAAA); ok && w.r.allowedNS(ip) {
+					g.addrs = append(g.addrs, ip.Unmap())
 				}
 			}
 		}
@@ -569,6 +613,14 @@ func (w *walker) delegate(zone, child string, ns []dns.RR, resp *dns.Msg, depth 
 			if len(addrs) >= 4 {
 				break
 			}
+			key := strings.ToLower(dns.Fqdn(n))
+			if w.nsResolving[key] {
+				continue
+			}
+			if w.nsResolving == nil {
+				w.nsResolving = make(map[string]bool)
+			}
+			w.nsResolving[key] = true
 			for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA} {
 				if typ == dns.TypeAAAA && !w.r.opts.IPv6 {
 					continue
@@ -580,15 +632,15 @@ func (w *walker) delegate(zone, child string, ns []dns.RR, resp *dns.Msg, depth 
 				for _, rr := range m.Answer {
 					switch a := rr.(type) {
 					case *dns.A:
-						if ip, ok := netip.AddrFromSlice(a.A); ok {
+						if ip, ok := netip.AddrFromSlice(a.A); ok && w.r.allowedNS(ip) {
 							addrs = append(addrs, ip.Unmap())
 							if rr.Header().Ttl < ttl {
 								ttl = rr.Header().Ttl
 							}
 						}
 					case *dns.AAAA:
-						if ip, ok := netip.AddrFromSlice(a.AAAA); ok {
-							addrs = append(addrs, ip)
+						if ip, ok := netip.AddrFromSlice(a.AAAA); ok && w.r.allowedNS(ip) {
+							addrs = append(addrs, ip.Unmap())
 							if rr.Header().Ttl < ttl {
 								ttl = rr.Header().Ttl
 							}
@@ -596,6 +648,7 @@ func (w *walker) delegate(zone, child string, ns []dns.RR, resp *dns.Msg, depth 
 					}
 				}
 			}
+			delete(w.nsResolving, key)
 		}
 	}
 	if len(addrs) == 0 {
@@ -623,14 +676,14 @@ func negative(resp *dns.Msg, zone, name string, qtype uint16) *dns.Msg {
 	return &dns.Msg{
 		MsgHdr: dns.MsgHdr{Response: true, Rcode: resp.Rcode},
 		Answer: authoritative(resp.Answer, name, zone, qtype),
-		Ns:     soaRecords(resp.Ns, zone),
+		Ns:     soaRecords(resp.Ns, zone, name),
 	}
 }
 
-func soaRecords(rrs []dns.RR, zone string) []dns.RR {
+func soaRecords(rrs []dns.RR, zone, name string) []dns.RR {
 	var out []dns.RR
 	for _, rr := range rrs {
-		if rr.Header().Rrtype == dns.TypeSOA && within(rr.Header().Name, zone) {
+		if rr.Header().Rrtype == dns.TypeSOA && within(rr.Header().Name, zone) && within(name, rr.Header().Name) {
 			out = append(out, rr)
 		}
 	}

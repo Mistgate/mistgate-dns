@@ -556,6 +556,51 @@ func TestPrefetchOnce(t *testing.T) {
 	}
 }
 
+func TestFailedPrefetchKeepsAnswer(t *testing.T) {
+	addr := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(response(q, dns.RcodeServerFailure)) }))
+	r := New(Options{Upstreams: []string{addr}, CacheBytes: 65536})
+	q := unpack(t, testQuery(t, 1))
+	k := cacheKey(q)
+	r.put(k, answer(q, 60))
+	if _, err := r.resolve(context.Background(), k, q, true); err == nil {
+		t.Fatal("prefetch against a failing upstream reported success")
+	}
+	if m, state := r.get(k); state != 1 || len(m.Answer) != 1 {
+		t.Fatalf("state %d after a failed prefetch", state)
+	}
+}
+
+func TestFailedRefreshKeepsStaleAnswer(t *testing.T) {
+	addr := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(response(q, dns.RcodeServerFailure)) }))
+	r := New(Options{Upstreams: []string{addr}, CacheBytes: 65536})
+	q := unpack(t, testQuery(t, 1))
+	k := cacheKey(q)
+	r.put(k, answer(q, 60))
+	s := &r.shards[int(k[0])%len(r.shards)]
+	s.Lock()
+	s.items[k].Value.(*entry).expires = time.Now().Add(-time.Second)
+	s.Unlock()
+	if _, err := r.resolve(context.Background(), k, q, false); err == nil {
+		t.Fatal("refresh against a failing upstream reported success")
+	}
+	if m, state := r.get(k); state != 2 || len(m.Answer) != 1 {
+		t.Fatalf("state %d after a failed refresh of a stale entry", state)
+	}
+}
+
+func TestFailedPrefetchWithoutEntryCachesNothing(t *testing.T) {
+	addr := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(response(q, dns.RcodeServerFailure)) }))
+	r := New(Options{Upstreams: []string{addr}, CacheBytes: 65536})
+	q := unpack(t, testQuery(t, 1))
+	k := cacheKey(q)
+	if _, err := r.resolve(context.Background(), k, q, true); err == nil {
+		t.Fatal("prefetch against a failing upstream reported success")
+	}
+	if _, state := r.get(k); state != 0 {
+		t.Fatalf("a failed prefetch cached SERVFAIL, state %d", state)
+	}
+}
+
 func TestLeaderRechecksCache(t *testing.T) {
 	r := New(Options{CacheBytes: 65536})
 	q := unpack(t, testQuery(t, 1))

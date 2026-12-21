@@ -1410,7 +1410,7 @@ func TestRecursionAllDownProbe(t *testing.T) {
 		t.Fatalf("all servers dead: %v", m)
 	}
 	alive.Store(true)
-	if m := resolve(t, r, "www.down.test.", dns.TypeA); !hasA(m, "www.down.test.", "192.0.2.61") {
+	if m := resolve(t, r, "other.down.test.", dns.TypeA); !hasA(m, "other.down.test.", "192.0.2.61") {
 		t.Fatalf("probe of an all-down zone: %v", m)
 	}
 }
@@ -1420,4 +1420,372 @@ func (z *fakeZone) setGlue(child string, rrs ...dns.RR) {
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	z.glue[child] = rrs
+}
+
+func TestBlockedNSAddresses(t *testing.T) {
+	l := newLab(t)
+	root := newZone(".").delegate("example.", 60, nsGlue{"ns.example.", "10.0.0.1"}, nsGlue{"ns2.example.", "192.0.2.53"})
+	opts := l.options(l.serve(root))
+	opts.labPort = nil
+	var forbidden atomic.Int32
+	dial := (&net.Dialer{}).DialContext
+	opts.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, _, _ := net.SplitHostPort(addr)
+		if host == "10.0.0.1" || host == "192.0.2.53" {
+			forbidden.Add(1)
+			return nil, fmt.Errorf("blocked target")
+		}
+		return dial(ctx, network, addr)
+	}
+	r := New(opts)
+	if m := resolve(t, r, "www.example.", dns.TypeA); m.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("rcode = %d", m.Rcode)
+	}
+	if forbidden.Load() != 0 {
+		t.Fatal("queried blocked address")
+	}
+	for _, s := range []string{"127.0.0.1", "::1", "::ffff:10.0.0.1", "100.64.0.1", "169.254.169.254", "198.18.0.1", "203.0.113.1", "240.0.0.1", "fc00::1", "fe80::1", "2001:db8::1", "0.0.0.1", "192.0.0.1", "192.88.99.1", "198.51.100.1", "::ffff:100.64.0.1", "::ffff:192.0.2.1"} {
+		if r.allowedNS(netip.MustParseAddr(s)) {
+			t.Errorf("allowed %s", s)
+		}
+	}
+}
+
+func TestRefusedServerAvoidedForZone(t *testing.T) {
+	oldExplore := exploreOne
+	exploreOne = 0
+	t.Cleanup(func() { exploreOne = oldExplore })
+	l := newLab(t)
+	var refused, good atomic.Int32
+	bad := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		refused.Add(1)
+		m := new(dns.Msg)
+		m.SetRcode(q, dns.RcodeRefused)
+		w.WriteMsg(m)
+	}))
+	ok := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		good.Add(1)
+		m := new(dns.Msg)
+		m.SetReply(q)
+		m.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("8.8.8.8")}}
+		w.WriteMsg(m)
+	}))
+	r := New(l.options(bad, ok))
+	a, b := netip.MustParseAddrPort(bad), netip.MustParseAddrPort(ok)
+	r.rec.rtt.m[a.String()] = &rttState{srtt: time.Millisecond}
+	r.rec.rtt.m[b.String()] = &rttState{srtt: time.Second}
+	w := &walker{r: r, rc: r.rec, ctx: context.Background(), left: 32}
+	if _, err := w.ask("example.", []netip.AddrPort{a, b}, "one.example.", dns.TypeA, dns.ClassINET); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ask("example.", []netip.AddrPort{a, b}, "two.example.", dns.TypeA, dns.ClassINET); err != nil {
+		t.Fatal(err)
+	}
+	if refused.Load() != 1 || good.Load() != 2 {
+		t.Fatalf("refused %d good %d", refused.Load(), good.Load())
+	}
+}
+
+func TestBadServerStillTriedLast(t *testing.T) {
+	l := newLab(t)
+	var first atomic.Bool
+	flaky := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := new(dns.Msg)
+		if first.CompareAndSwap(false, true) {
+			m.SetRcode(q, dns.RcodeRefused)
+		} else {
+			m.SetReply(q)
+			m.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("8.8.8.8")}}
+		}
+		w.WriteMsg(m)
+	}))
+	broken := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetRcode(q, dns.RcodeServerFailure)
+		w.WriteMsg(m)
+	}))
+	r := New(l.options(flaky, broken))
+	a, b := netip.MustParseAddrPort(flaky), netip.MustParseAddrPort(broken)
+	r.rec.badZone.set("example.|"+a.String(), time.Now().Add(5*time.Minute))
+	w := &walker{r: r, rc: r.rec, ctx: context.Background(), left: 32}
+	first.Store(true) // the flaky server answers from now on
+	if _, err := w.ask("example.", []netip.AddrPort{a, b}, "one.example.", dns.TypeA, dns.ClassINET); err != nil {
+		t.Fatalf("a server marked bad must stay the last resort: %v", err)
+	}
+}
+
+func TestAllowedNSv6(t *testing.T) {
+	r := New(Options{})
+	for _, s := range []string{"fec0::1", "64:ff9b::a00:1", "::a00:1", "2001:db8::1", "fd00::1", "fe80::1", "::1"} {
+		if r.allowedNS(netip.MustParseAddr(s)) {
+			t.Errorf("%s allowed", s)
+		}
+	}
+	if !r.allowedNS(netip.MustParseAddr("2001:500:2::c")) {
+		t.Error("a root server address refused")
+	}
+}
+
+func TestSERVFAILCacheExpires(t *testing.T) {
+	l := newLab(t)
+	var calls atomic.Int32
+	root := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		calls.Add(1)
+		m := new(dns.Msg)
+		m.SetRcode(q, dns.RcodeRefused)
+		w.WriteMsg(m)
+	}))
+	r := New(l.options(root))
+	for i := 0; i < 2; i++ {
+		if m := resolve(t, r, "failure.", dns.TypeA); m.Rcode != dns.RcodeServerFailure {
+			t.Fatalf("rcode %d", m.Rcode)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls %d", calls.Load())
+	}
+	var q dns.Msg
+	if err := q.Unpack(query("failure.", dns.TypeA)); err != nil {
+		t.Fatal(err)
+	}
+	k := cacheKey(&q)
+	s := &r.shards[int(k[0])%len(r.shards)]
+	s.Lock()
+	e := s.items[k].Value.(*entry)
+	if e.ttl != 5*time.Second {
+		t.Fatalf("TTL %v", e.ttl)
+	}
+	e.expires = time.Now().Add(-time.Second)
+	s.Unlock()
+	if m := resolve(t, r, "failure.", dns.TypeA); m.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("rcode %d", m.Rcode)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls after expiry %d", calls.Load())
+	}
+}
+
+func TestSiblingSOANotCached(t *testing.T) {
+	l := newLab(t)
+	var calls atomic.Int32
+	root := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		calls.Add(1)
+		m := new(dns.Msg)
+		m.SetRcode(q, dns.RcodeNameError)
+		m.Ns = []dns.RR{newZone("sibling.example.").soa(60)}
+		w.WriteMsg(m)
+	}))
+	r := New(l.options(root))
+	for i := 0; i < 2; i++ {
+		m := resolve(t, r, "missing.example.", dns.TypeA)
+		if m.Rcode != dns.RcodeNameError || len(m.Ns) != 0 {
+			t.Fatalf("response %v", m)
+		}
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("calls %d", calls.Load())
+	}
+}
+
+func TestNSResolutionLoopGuard(t *testing.T) {
+	l := newLab(t)
+	var calls atomic.Int32
+	z := newZone(".").delegate("a.", 60, nsGlue{"ns.b.", ""}).delegate("b.", 60, nsGlue{"ns.a.", ""})
+	root := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { calls.Add(1); z.ServeDNS(w, q) }))
+	r := New(l.options(root))
+	if m := resolve(t, r, "www.a.", dns.TypeA); m.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("rcode %d", m.Rcode)
+	}
+	if calls.Load() > 3 {
+		t.Fatalf("queries %d", calls.Load())
+	}
+}
+
+func TestBlockedNSAddressesFromAAAAAndResolvedNames(t *testing.T) {
+	l := newLab(t)
+	root := newZone(".")
+	root.delegate("glue6.", 60, nsGlue{"ns.glue6.", ""})
+	root.setGlue("glue6.", &dns.AAAA{Hdr: dns.RR_Header{Name: "ns.glue6.", Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60}, AAAA: net.ParseIP("fc00::1")})
+	root.delegate("res4.", 60, nsGlue{"h4.", ""})
+	root.a("h4.", "10.0.0.1", 60)
+	root.delegate("res6.", 60, nsGlue{"h6.", ""})
+	root.add(&dns.AAAA{Hdr: dns.RR_Header{Name: "h6.", Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60}, AAAA: net.ParseIP("fc00::2")})
+	opts := l.options(l.serve(root))
+	opts.labPort = nil
+	opts.IPv6 = true
+	var forbidden atomic.Int32
+	dial := (&net.Dialer{}).DialContext
+	opts.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, _, _ := net.SplitHostPort(addr)
+		if host == "10.0.0.1" || host == "fc00::1" || host == "fc00::2" {
+			forbidden.Add(1)
+			return nil, fmt.Errorf("blocked target")
+		}
+		return dial(ctx, network, addr)
+	}
+	r := New(opts)
+	for _, name := range []string{"www.glue6.", "www.res4.", "www.res6."} {
+		if m := resolve(t, r, name, dns.TypeA); m.Rcode != dns.RcodeServerFailure {
+			t.Fatalf("%s rcode = %d", name, m.Rcode)
+		}
+	}
+	if forbidden.Load() != 0 {
+		t.Fatalf("queried %d blocked addresses", forbidden.Load())
+	}
+}
+
+func TestBadZonePenalty(t *testing.T) {
+	for _, kind := range []string{"refused", "lame"} {
+		t.Run(kind, func(t *testing.T) {
+			oldExplore := exploreOne
+			exploreOne = 0
+			t.Cleanup(func() { exploreOne = oldExplore })
+			l := newLab(t)
+			var bad atomic.Int32
+			badAddr := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+				bad.Add(1)
+				m := new(dns.Msg)
+				if kind == "refused" {
+					m.SetRcode(q, dns.RcodeRefused)
+				} else {
+					m.SetReply(q) // NOERROR with no answer, no SOA and no referral
+				}
+				w.WriteMsg(m)
+			}))
+			okAddr := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+				m := new(dns.Msg)
+				m.SetReply(q)
+				m.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("8.8.8.8")}}
+				w.WriteMsg(m)
+			}))
+			r := New(l.options(badAddr, okAddr))
+			a, b := netip.MustParseAddrPort(badAddr), netip.MustParseAddrPort(okAddr)
+			r.rec.rtt.m[a.String()] = &rttState{srtt: time.Millisecond}
+			r.rec.rtt.m[b.String()] = &rttState{srtt: time.Second}
+			w := &walker{r: r, rc: r.rec, ctx: context.Background(), left: 32}
+			if _, err := w.ask("example.", []netip.AddrPort{a, b}, "one.example.", dns.TypeA, dns.ClassINET); err != nil {
+				t.Fatal(err)
+			}
+			seen := bad.Load()
+			if seen == 0 {
+				t.Fatal("the bad server was never asked")
+			}
+			if got := r.rec.rtt.m[b.String()].srtt; got >= time.Second {
+				t.Fatalf("srtt after a good answer = %v", got)
+			}
+			key := "example.|" + a.String()
+			if !r.rec.badZone.live(key, time.Now().Add(4*time.Minute)) || r.rec.badZone.live(key, time.Now().Add(6*time.Minute)) {
+				t.Fatal("the penalty is not about five minutes")
+			}
+			if got := r.rec.rtt.m[a.String()].srtt; got < 50*time.Millisecond {
+				t.Fatalf("srtt after a bad answer = %v", got)
+			}
+			if _, err := w.ask("example.", []netip.AddrPort{a, b}, "two.example.", dns.TypeA, dns.ClassINET); err != nil {
+				t.Fatal(err)
+			}
+			if bad.Load() != seen {
+				t.Fatalf("the penalised server was asked again: %d -> %d", seen, bad.Load())
+			}
+		})
+	}
+}
+
+func TestExpiredSERVFAILIsNotServedStale(t *testing.T) {
+	l := newLab(t)
+	var calls atomic.Int32
+	root := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		calls.Add(1)
+		m := new(dns.Msg)
+		m.SetRcode(q, dns.RcodeRefused)
+		w.WriteMsg(m)
+	}))
+	r := New(l.options(root))
+	if m := resolve(t, r, "failure.", dns.TypeA); m.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("rcode %d", m.Rcode)
+	}
+	var q dns.Msg
+	if err := q.Unpack(query("failure.", dns.TypeA)); err != nil {
+		t.Fatal(err)
+	}
+	k := cacheKey(&q)
+	s := &r.shards[int(k[0])%len(r.shards)]
+	s.Lock()
+	s.items[k].Value.(*entry).expires = time.Now().Add(-time.Second)
+	s.Unlock()
+	for i := 0; i < 2; i++ {
+		if m := resolve(t, r, "failure.", dns.TypeA); m.Rcode != dns.RcodeServerFailure {
+			t.Fatalf("rcode %d", m.Rcode)
+		}
+	}
+	// The expired failure is a miss: it is asked again once and the new failure is cached, not served as stale.
+	if calls.Load() != 2 || r.stats.stale.Load() != 0 {
+		t.Fatalf("calls %d stale %d", calls.Load(), r.stats.stale.Load())
+	}
+}
+
+func TestParentSOANotKept(t *testing.T) {
+	setFastTimeouts(t)
+	l := newLab(t)
+	rootSOA := &dns.SOA{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 60}, Ns: "a.root-servers.net.", Mbox: "host.root-servers.net.", Serial: 1, Refresh: 3600, Retry: 600, Expire: 86400, Minttl: 60}
+	child := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := new(dns.Msg)
+		if !strings.EqualFold(q.Question[0].Name, "missing.example.") {
+			m.SetReply(q) // minimised ancestor queries: NODATA from the real zone
+			m.Ns = []dns.RR{newZone("example.").soa(60)}
+		} else {
+			m.SetRcode(q, dns.RcodeNameError)
+			m.Ns = []dns.RR{rootSOA}
+		}
+		w.WriteMsg(m)
+	}))
+	childIP := netip.MustParseAddrPort(child).Addr().String()
+	root := newZone(".").delegate("example.", 60, nsGlue{"ns.example.", childIP})
+	r := New(l.options(l.serve(root)))
+	if m := resolve(t, r, "missing.example.", dns.TypeA); m.Rcode != dns.RcodeNameError || len(m.Ns) != 0 {
+		t.Fatalf("response %v", m)
+	}
+}
+
+func TestNSNameResolvedAgainLater(t *testing.T) {
+	setFastTimeouts(t)
+	l := newLab(t)
+	rootIP, xIP, abIP := l.reserve(), l.reserve(), l.reserve()
+	x := newZone("x.").a("ns.x.", abIP, 60)
+	ab := newZone("ab.").cname("www.a.", "www.b.", 60).a("www.b.", "192.0.2.7", 60)
+	root := newZone(".").delegate("x.", 60, nsGlue{"ns.x.", xIP}).delegate("a.", 60, nsGlue{"ns.x.", ""}).delegate("b.", 60, nsGlue{"ns.x.", ""})
+	l.serveAt(xIP, x)
+	l.serveAt(abIP, ab)
+	r := New(l.options(l.serveAt(rootIP, root)))
+	if m := resolve(t, r, "www.a.", dns.TypeA); !hasA(m, "www.b.", "192.0.2.7") {
+		t.Fatalf("second delegation through the same NS name: %v", m)
+	}
+}
+
+func TestInnerZoneSOAKept(t *testing.T) {
+	l := newLab(t)
+	inner := newZone("b.example.").soa(60)
+	child := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := new(dns.Msg)
+		switch name := strings.ToLower(q.Question[0].Name); {
+		case name == "gone.b.example.":
+			m.SetRcode(q, dns.RcodeNameError)
+			m.Ns = []dns.RR{inner}
+		case name == "here.b.example.":
+			m.SetReply(q)
+			m.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("8.8.8.8")}}
+			m.Ns = []dns.RR{inner}
+		default:
+			m.SetReply(q)
+			m.Ns = []dns.RR{newZone("example.").soa(60)}
+		}
+		w.WriteMsg(m)
+	}))
+	root := newZone(".").delegate("example.", 60, nsGlue{"ns.example.", netip.MustParseAddrPort(child).Addr().String()})
+	r := New(l.options(l.serve(root)))
+	if m := resolve(t, r, "gone.b.example.", dns.TypeA); m.Rcode != dns.RcodeNameError || len(m.Ns) != 1 {
+		t.Fatalf("negative answer lost the SOA of the zone between the cut and the name: %v", m)
+	}
+	if m := resolve(t, r, "here.b.example.", dns.TypeA); !hasA(m, "here.b.example.", "8.8.8.8") || len(m.Ns) != 1 {
+		t.Fatalf("positive answer lost the SOA: %v", m)
+	}
 }
