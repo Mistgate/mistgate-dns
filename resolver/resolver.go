@@ -185,28 +185,72 @@ func (r *Resolver) leave(client string) {
 	}
 }
 
-// Compressed names make a small message huge once it is unpacked: 64 KiB of two-byte pointers to one long name become
-// several megabytes. So the size and the record counts of the header are looked at first.
+// Compressed names make a small message huge once it is unpacked: two bytes that point to a long name become a string of
+// up to a kilobyte. So its size, its record counts and the types of its records are looked at first.
 const (
 	maxQuery        = 4096
+	maxReply        = 16384
 	maxReplyRecords = 400
 )
 
-// plausibleQuery says whether a client's message can be a query: one question, no answers, at most OPT and TSIG besides.
+// plausibleQuery says whether a client's message can be a query: one question, no answers, at most OPT and a signature.
 func plausibleQuery(b []byte) bool {
 	return len(b) >= 12 && len(b) <= maxQuery &&
 		binary.BigEndian.Uint16(b[4:]) == 1 && binary.BigEndian.Uint16(b[6:]) == 0 &&
-		binary.BigEndian.Uint16(b[8:]) == 0 && binary.BigEndian.Uint16(b[10:]) <= 2
+		binary.BigEndian.Uint16(b[8:]) == 0 && binary.BigEndian.Uint16(b[10:]) <= 2 &&
+		eachRecord(b, func(rrtype uint16) bool {
+			return rrtype == dns.TypeOPT || rrtype == dns.TypeTSIG || rrtype == dns.TypeSIG
+		})
 }
 
-// unpackReply unpacks an upstream's message unless it holds more records than an honest answer does.
-func unpackReply(b []byte) (*dns.Msg, error) {
-	if len(b) < 12 {
-		return nil, errors.New("short DNS message")
+// plausibleReply says whether an upstream's message may be unpacked. HIP is the one type miekg/dns reads a whole list of
+// compressed names from: a single record of 64 KiB takes 34 MiB. Nobody asks for it here.
+func plausibleReply(b []byte) bool {
+	return len(b) >= 12 && len(b) <= maxReply && binary.BigEndian.Uint16(b[4:]) <= 1 &&
+		int(binary.BigEndian.Uint16(b[6:]))+int(binary.BigEndian.Uint16(b[8:]))+int(binary.BigEndian.Uint16(b[10:])) <= maxReplyRecords &&
+		eachRecord(b, func(rrtype uint16) bool { return rrtype != dns.TypeHIP })
+}
+
+// eachRecord walks the records of a message without unpacking them and says whether ok holds for the type of each. A
+// message cut short passes: Unpack stops at the same place.
+func eachRecord(b []byte, ok func(rrtype uint16) bool) bool {
+	off := 12
+	name := func() bool { // moves off past a name; false = the message ends in it
+		for off < len(b) {
+			switch n := int(b[off]); {
+			case n == 0:
+				off++
+				return true
+			case n >= 0xc0:
+				off += 2
+				return true
+			default:
+				off += 1 + n
+			}
+		}
+		return false
 	}
-	if binary.BigEndian.Uint16(b[4:]) > 1 ||
-		int(binary.BigEndian.Uint16(b[6:]))+int(binary.BigEndian.Uint16(b[8:]))+int(binary.BigEndian.Uint16(b[10:])) > maxReplyRecords {
-		return nil, errors.New("too many records in a DNS message")
+	for range binary.BigEndian.Uint16(b[4:]) {
+		if !name() {
+			return true
+		}
+		off += 4
+	}
+	for range int(binary.BigEndian.Uint16(b[6:])) + int(binary.BigEndian.Uint16(b[8:])) + int(binary.BigEndian.Uint16(b[10:])) {
+		if !name() || off+10 > len(b) {
+			return true
+		}
+		if !ok(binary.BigEndian.Uint16(b[off:])) {
+			return false
+		}
+		off += 10 + int(binary.BigEndian.Uint16(b[off+8:]))
+	}
+	return true
+}
+
+func unpackReply(b []byte) (*dns.Msg, error) {
+	if !plausibleReply(b) {
+		return nil, errors.New("not an honest DNS answer")
 	}
 	m := new(dns.Msg)
 	return m, m.Unpack(b)
@@ -308,17 +352,15 @@ func (r *Resolver) exchange(ctx context.Context, wire []byte, client string, tcp
 		if state == 1 {
 			r.stats.hits.Add(1)
 			ans = cached
-			if r.prefetchDue(key) {
-				go r.prefetch(key, q.Copy())
-			}
-		} else {
-			b, err := []byte(nil), errClientBusy
-			if r.enter(client) {
-				func() {
+			if r.prefetchDue(key) && r.enter(client) {
+				fresh := q.Copy()
+				go func() {
 					defer r.leave(client)
-					b, err = r.resolveWait(ctx, key, q.Copy(), state == 2)
+					r.prefetch(key, fresh)
 				}()
 			}
+		} else {
+			b, err := r.resolveWait(ctx, key, q.Copy(), state == 2, client)
 			if err != nil {
 				if state == 2 {
 					ans = cached
@@ -528,8 +570,12 @@ func (r *Resolver) put(k [32]byte, m *dns.Msg) {
 
 // resolveWait waits for resolve; with a stale answer at hand it gives up after staleAfter and lets resolve finish
 // in the background, so the next client gets the fresh answer.
-func (r *Resolver) resolveWait(ctx context.Context, k [32]byte, q *dns.Msg, haveStale bool) ([]byte, error) {
+func (r *Resolver) resolveWait(ctx context.Context, k [32]byte, q *dns.Msg, haveStale bool, client string) ([]byte, error) {
+	if !r.enter(client) {
+		return nil, errClientBusy
+	}
 	if !haveStale {
+		defer r.leave(client)
 		return r.resolve(ctx, k, q, false)
 	}
 	type result struct {
@@ -538,6 +584,7 @@ func (r *Resolver) resolveWait(ctx context.Context, k [32]byte, q *dns.Msg, have
 	}
 	ch := make(chan result, 1)
 	go func() {
+		defer r.leave(client) // it holds its slot after the client got the stale answer
 		b, err := r.resolve(context.WithoutCancel(ctx), k, q, false)
 		ch <- result{b, err}
 	}()

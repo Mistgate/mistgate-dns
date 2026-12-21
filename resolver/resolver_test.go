@@ -904,3 +904,127 @@ func TestOneClientCannotHoldEverySlot(t *testing.T) {
 		t.Errorf("%d clients still counted", len(r.busy))
 	}
 }
+
+// hip is a message with one HIP record whose list of rendezvous servers is n pointers to the longest question name.
+func hip(response bool, n int) []byte {
+	b := bomb(7, response, 0)
+	binary.BigEndian.PutUint16(b[10:], 1)
+	b = append(b, 0, 0, 55, 0, 1, 0, 0, 0, 0)
+	b = binary.BigEndian.AppendUint16(b, uint16(8+2*n))
+	b = append(b, 1, 2, 0, 3, 0, 0, 0, 0) // a tag and a key of one and three bytes
+	for i := 0; i < n; i++ {
+		b = append(b, 0xc0, 12)
+	}
+	return b
+}
+
+func TestHIPIsNotUnpacked(t *testing.T) {
+	r := New(Options{})
+	q, a := hip(false, 1800), hip(true, 7000)
+	if n := allocated(func() { new(dns.Msg).Unpack(q) }); n < 1<<20 {
+		t.Fatalf("the message is no bomb: %d bytes", n)
+	}
+	if n := allocated(func() { r.ExchangeTCP(context.Background(), q, "client") }); n > 64<<10 {
+		t.Errorf("a query allocated %d bytes", n)
+	}
+	if n := allocated(func() { unpackReply(a) }); n > 64<<10 {
+		t.Errorf("an answer allocated %d bytes", n)
+	}
+	// Behind other records, in any section, and with a compressed owner.
+	m := new(dns.Msg)
+	m.SetQuestion("example.com.", dns.TypeA)
+	m = answer(m, 60)
+	m.Compress = true
+	b := pack(m)
+	if _, err := unpackReply(b); err != nil {
+		t.Fatal(err)
+	}
+	for _, off := range []int{8, 10} {
+		x := append(append([]byte(nil), b...), 0xc0, 12, 0, 55, 0, 1, 0, 0, 0, 0, 0, 0)
+		x[off+1]++
+		if plausibleReply(x) {
+			t.Errorf("a HIP record of section %d was not seen", off)
+		}
+	}
+	for i := range b { // cut short anywhere, or with any byte broken: no panic
+		unpackReply(b[:i])
+		x := append([]byte(nil), b...)
+		x[i] = 0xff
+		unpackReply(x)
+	}
+	if plausibleReply(append(b, make([]byte, maxReply)...)) {
+		t.Error("an answer over the size limit")
+	}
+}
+
+// A prefetch and a refresh behind a stale answer hold a slot after the client got its answer: they count too.
+func TestBackgroundQueriesCountForTheClient(t *testing.T) {
+	old := staleAfter
+	staleAfter = 20 * time.Millisecond
+	defer func() { staleAfter = old }()
+	release := make(chan struct{})
+	r := New(Options{CacheBytes: 1 << 20, Upstreams: []string{"192.0.2.1"}, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		<-release
+		return nil, errors.New("dead")
+	}})
+	busy := func() (n int) {
+		r.bucketMu.Lock()
+		defer r.bucketMu.Unlock()
+		for _, v := range r.busy {
+			n += v
+		}
+		return n
+	}
+	wait := func(want int) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); busy() != want; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%d queries counted, want %d", busy(), want)
+			}
+		}
+	}
+	fresh := new(dns.Msg)
+	fresh.SetQuestion("fresh.example.", dns.TypeA)
+	r.put(cacheKey(fresh), answer(fresh, 60))
+	if r.Exchange(context.Background(), pack(fresh), "client"); busy() != 0 {
+		t.Fatal("an answer from the cache is counted as waiting")
+	}
+	for i, left := range []time.Duration{500 * time.Millisecond, -time.Second} { // about to expire, and stale
+		q := new(dns.Msg)
+		q.SetQuestion(fmt.Sprintf("n%d.example.", i), dns.TypeA)
+		k := cacheKey(q)
+		r.put(k, answer(q, 60))
+		s := &r.shards[int(k[0])%len(r.shards)]
+		s.Lock()
+		s.items[k].Value.(*entry).expires = time.Now().Add(left)
+		s.Unlock()
+		if m := unpack(t, r.Exchange(context.Background(), pack(q), "client")); len(m.Answer) != 1 {
+			t.Fatalf("no cached answer: %v", m)
+		}
+		wait(i + 1)
+	}
+	close(release)
+	wait(0)
+}
+
+// No type miekg/dns knows may turn one accepted message into megabytes, whatever fills its data.
+func TestNoRecordTypeIsABomb(t *testing.T) {
+	const size = maxReply - 300
+	fills := map[string][]byte{"pointers": {0xc0, 12}, "zeros": {0}, "one-byte strings": {1, 0}, "ones": {1}, "options": {0, 9, 0, 0}, "keys": {0, 1, 0, 0}}
+	for rrtype := range dns.TypeToRR {
+		for name, fill := range fills {
+			for lead := 0; lead <= 24; lead++ { // the fixed fields before a list
+				b := bomb(7, true, 0)
+				binary.BigEndian.PutUint16(b[6:], 1)
+				b = append(b, 0)
+				b = binary.BigEndian.AppendUint16(b, rrtype)
+				b = append(b, 0, 1, 0, 0, 0, 0)
+				b = binary.BigEndian.AppendUint16(b, size)
+				b = append(append(b, make([]byte, lead)...), bytes.Repeat(fill, size)[:size-lead]...)
+				if n := allocated(func() { unpackReply(b) }); n > 2<<20 {
+					t.Errorf("%s filled with %s after %d bytes: %d bytes", dns.TypeToString[rrtype], name, lead, n)
+				}
+			}
+		}
+	}
+}
