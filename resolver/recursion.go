@@ -521,6 +521,8 @@ var blockedNSPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
 	netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("2001:db8::/32"),
+	// 6to4 and Teredo carry an IPv4 address inside; no real name server sits behind them.
+	netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("2001::/32"),
 }
 
 func (r *Resolver) allowedNS(ip netip.Addr) bool {

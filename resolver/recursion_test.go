@@ -1516,7 +1516,7 @@ func TestBadServerStillTriedLast(t *testing.T) {
 
 func TestAllowedNSv6(t *testing.T) {
 	r := New(Options{})
-	for _, s := range []string{"fec0::1", "64:ff9b::a00:1", "::a00:1", "2001:db8::1", "fd00::1", "fe80::1", "::1"} {
+	for _, s := range []string{"fec0::1", "64:ff9b::a00:1", "2002:a00:1::1", "2001:0:a00:1::1", "::a00:1", "2001:db8::1", "fd00::1", "fe80::1", "::1"} {
 		if r.allowedNS(netip.MustParseAddr(s)) {
 			t.Errorf("%s allowed", s)
 		}
