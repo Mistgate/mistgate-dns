@@ -213,6 +213,7 @@ One `Resolver` serves any number of goroutines. It needs no closing.
 Good to know:
 
 - **No errors from the three `Exchange` calls.** A failed lookup is an answer with SERVFAIL, so check `Rcode`.
+- **Other names in an answer keep the case their zone uses,** for example the target of a CNAME. Compare DNS names without regard to case.
 - **Cancelling `ctx` does not stop a lookup that has started:** others may be waiting for it. The call that started it can take up to 5 seconds, whatever its deadline. Calls that only wait return at once.
 
 ### Options
