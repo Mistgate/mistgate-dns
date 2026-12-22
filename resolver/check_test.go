@@ -86,8 +86,11 @@ func TestCheck(t *testing.T) {
 		}
 		before := r.Stats()
 		c, err := r.Check(context.Background())
-		if (err == nil) != tc.ok || c.Fallback != tc.fallback || c.Took <= 0 {
+		if (err == nil) != tc.ok || c.Fallback != tc.fallback {
 			t.Errorf("%s: %+v, %v", tc.name, c, err)
+		}
+		if waited := tc.root == silent && tc.opts.Upstreams == nil; waited && c.Took < recursionTimeout {
+			t.Errorf("%s: silent roots took %v", tc.name, c.Took)
 		}
 		after := r.Stats()
 		after.UpstreamErrors = before.UpstreamErrors
