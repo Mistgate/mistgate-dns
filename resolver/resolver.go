@@ -39,9 +39,10 @@ type Options struct {
 type Counters struct {
 	Queries, Hits, StaleServed, NXDOMAIN, SERVFAIL, Refused, UpstreamErrors, Panics, Recursions, Fallbacks, BreakerTrips uint64
 	Busy                                                                                                                 uint64 // queries refused because their client had too many waiting; also in SERVFAIL or StaleServed
+	Blocked                                                                                                              uint64 // answers of ExchangeBlocking that a list replaced
 }
 type counters struct {
-	queries, hits, stale, nxdomain, servfail, refused, upstreamErrors, panics, recursions, fallbacks, busy atomic.Uint64
+	queries, hits, stale, nxdomain, servfail, refused, upstreamErrors, panics, recursions, fallbacks, busy, blocked atomic.Uint64
 }
 type entry struct {
 	servfail        bool
@@ -116,7 +117,7 @@ func New(opts Options) *Resolver {
 }
 func (r *Resolver) Stats() Counters {
 	s := &r.stats
-	return Counters{s.queries.Load(), s.hits.Load(), s.stale.Load(), s.nxdomain.Load(), s.servfail.Load(), s.refused.Load(), s.upstreamErrors.Load(), s.panics.Load(), s.recursions.Load(), s.fallbacks.Load(), r.rec.breaker.count(), s.busy.Load()}
+	return Counters{s.queries.Load(), s.hits.Load(), s.stale.Load(), s.nxdomain.Load(), s.servfail.Load(), s.refused.Load(), s.upstreamErrors.Load(), s.panics.Load(), s.recursions.Load(), s.fallbacks.Load(), r.rec.breaker.count(), s.busy.Load(), s.blocked.Load()}
 }
 
 // allow applies the per-client token bucket. The agent's own lookups (client "") are not limited.
@@ -332,12 +333,18 @@ func pack(m *dns.Msg) []byte {
 	return b
 }
 func (r *Resolver) Exchange(ctx context.Context, query []byte, client string) []byte {
-	return r.exchange(ctx, query, client, false)
+	return r.exchange(ctx, query, client, false, nil)
 }
 func (r *Resolver) ExchangeTCP(ctx context.Context, query []byte, client string) []byte {
-	return r.exchange(ctx, query, client, true)
+	return r.exchange(ctx, query, client, true, nil)
 }
-func (r *Resolver) exchange(ctx context.Context, wire []byte, client string, tcp bool) (out []byte) {
+
+// ExchangeBlocking answers like Exchange, or ExchangeTCP, except for the names on the list. The list comes with every query:
+// it may change at any time, and clients with and without one share the cache. nil blocks nothing.
+func (r *Resolver) ExchangeBlocking(ctx context.Context, query []byte, client string, tcp bool, list *Blocklist) []byte {
+	return r.exchange(ctx, query, client, tcp, list)
+}
+func (r *Resolver) exchange(ctx context.Context, wire []byte, client string, tcp bool, list *Blocklist) (out []byte) {
 	r.stats.queries.Add(1)
 	var q dns.Msg
 	edns, do := false, false
@@ -392,6 +399,9 @@ func (r *Resolver) exchange(ctx context.Context, wire []byte, client string, tcp
 		ans.Answer = []dns.RR{&dns.HINFO{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeHINFO, Class: q.Question[0].Qclass, Ttl: 0}, Cpu: "RFC8482"}}
 	} else if local := r.localAnswer(&q); local != nil {
 		ans = local
+	} else if blocked, allowed := list.find(q.Question[0].Name); blocked {
+		r.stats.blocked.Add(1)
+		ans = blockedAnswer(&q)
 	} else {
 		key := cacheKey(&q)
 		cached, state := r.get(key)
@@ -424,6 +434,11 @@ func (r *Resolver) exchange(ctx context.Context, wire []byte, client string, tcp
 					ans = response(&q, dns.RcodeServerFailure)
 				}
 			}
+		}
+		// The cache keeps the real answer: others may ask without a list.
+		if list != nil && !allowed && list.leadsToBlocked(ans) {
+			r.stats.blocked.Add(1)
+			ans = blockedAnswer(&q)
 		}
 	}
 	ans.Id = q.Id
