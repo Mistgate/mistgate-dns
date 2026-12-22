@@ -29,7 +29,7 @@ type Options struct {
 	Fallback   []string
 	Roots      []netip.AddrPort
 	IPv6       bool
-	CacheBytes int
+	CacheBytes int // memory the cache may take, overhead included; 0 = no cache
 	Dial       func(context.Context, string, string) (net.Conn, error)
 	RootCAs    *x509.CertPool
 
@@ -51,6 +51,13 @@ type entry struct {
 	ttl             time.Duration
 	prefetching     bool
 }
+
+// entryOverhead is what an entry takes besides its message: the entry itself, its place in the list and in the map with its
+// free slots, and rounding by the allocator. Most answers are shorter than that.
+const entryOverhead = 350
+
+func (e *entry) cost() int { return cap(e.wire) + entryOverhead }
+
 type shard struct {
 	sync.Mutex
 	items       map[[32]byte]*list.Element
@@ -476,7 +483,7 @@ func (r *Resolver) get(k [32]byte) (*dns.Msg, int) {
 	if now.After(v.expires.Add(24*time.Hour)) || (v.servfail && !now.Before(v.expires)) {
 		s.lru.Remove(e)
 		delete(s.items, k)
-		s.size -= len(v.wire)
+		s.size -= v.cost()
 		return nil, 0
 	}
 	m := new(dns.Msg)
@@ -603,23 +610,23 @@ func (r *Resolver) put(k [32]byte, m *dns.Msg) {
 	s := &r.shards[int(k[0])%len(r.shards)]
 	s.Lock()
 	defer s.Unlock()
-	if len(b) > s.limit {
+	now := time.Now()
+	v := &entry{key: k, wire: b, stored: now, expires: now.Add(time.Duration(ttl) * time.Second), ttl: time.Duration(ttl) * time.Second, servfail: m.Rcode == dns.RcodeServerFailure}
+	if v.cost() > s.limit {
 		return
 	}
 	if e := s.items[k]; e != nil {
-		s.size -= len(e.Value.(*entry).wire)
+		s.size -= e.Value.(*entry).cost()
 		s.lru.Remove(e)
 		delete(s.items, k)
 	}
-	now := time.Now()
-	v := &entry{key: k, wire: b, stored: now, expires: now.Add(time.Duration(ttl) * time.Second), ttl: time.Duration(ttl) * time.Second, servfail: m.Rcode == dns.RcodeServerFailure}
 	s.items[k] = s.lru.PushFront(v)
-	s.size += len(b)
+	s.size += v.cost()
 	for s.size > s.limit {
 		e := s.lru.Back()
 		v := e.Value.(*entry)
 		delete(s.items, v.key)
-		s.size -= len(v.wire)
+		s.size -= v.cost()
 		s.lru.Remove(e)
 	}
 }
