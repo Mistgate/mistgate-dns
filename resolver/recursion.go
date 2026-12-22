@@ -427,12 +427,7 @@ func (w *walker) exchange(server netip.AddrPort, name string, qtype, qclass uint
 		// authentic and the server is remembered as not echoing the case.
 		// A failed TCP retry proves nothing, and a TCP answer that echoes its
 		// case shows the server is fine.
-		m, err = w.overTCP(server, name, qtype, qclass)
-		if errors.Is(err, errCase) {
-			w.rc.noCaseFor(server.Addr())
-			err = nil
-		}
-		return m, err
+		return w.overTCP(server, name, qtype, qclass)
 	}
 	if err == nil && m.Rcode == dns.RcodeFormatError {
 		m, err = w.query(server, "udp", name, qtype, qclass, false)
@@ -454,6 +449,10 @@ func (w *walker) exchange(server netip.AddrPort, name string, qtype, qclass uint
 
 func (w *walker) overTCP(server netip.AddrPort, name string, qtype, qclass uint16) (*dns.Msg, error) {
 	m, err := w.query(server, "tcp", name, qtype, qclass, true)
+	if errors.Is(err, errCase) {
+		w.rc.noCaseFor(server.Addr())
+		err = nil
+	}
 	if err == nil && m.Rcode == dns.RcodeFormatError {
 		return w.query(server, "tcp", name, qtype, qclass, false)
 	}
