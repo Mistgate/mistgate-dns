@@ -38,9 +38,10 @@ type Options struct {
 
 type Counters struct {
 	Queries, Hits, StaleServed, NXDOMAIN, SERVFAIL, Refused, UpstreamErrors, Panics, Recursions, Fallbacks, BreakerTrips uint64
+	Busy                                                                                                                 uint64 // queries refused because their client had too many waiting; also in SERVFAIL or StaleServed
 }
 type counters struct {
-	queries, hits, stale, nxdomain, servfail, refused, upstreamErrors, panics, recursions, fallbacks atomic.Uint64
+	queries, hits, stale, nxdomain, servfail, refused, upstreamErrors, panics, recursions, fallbacks, busy atomic.Uint64
 }
 type entry struct {
 	servfail        bool
@@ -115,7 +116,7 @@ func New(opts Options) *Resolver {
 }
 func (r *Resolver) Stats() Counters {
 	s := &r.stats
-	return Counters{s.queries.Load(), s.hits.Load(), s.stale.Load(), s.nxdomain.Load(), s.servfail.Load(), s.refused.Load(), s.upstreamErrors.Load(), s.panics.Load(), s.recursions.Load(), s.fallbacks.Load(), r.rec.breaker.count()}
+	return Counters{s.queries.Load(), s.hits.Load(), s.stale.Load(), s.nxdomain.Load(), s.servfail.Load(), s.refused.Load(), s.upstreamErrors.Load(), s.panics.Load(), s.recursions.Load(), s.fallbacks.Load(), r.rec.breaker.count(), s.busy.Load()}
 }
 
 // allow applies the per-client token bucket. The agent's own lookups (client "") are not limited.
@@ -389,6 +390,8 @@ func (r *Resolver) exchange(ctx context.Context, wire []byte, client string, tcp
 	} else if q.Question[0].Qtype == dns.TypeANY {
 		ans = response(&q, dns.RcodeSuccess)
 		ans.Answer = []dns.RR{&dns.HINFO{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeHINFO, Class: q.Question[0].Qclass, Ttl: 0}, Cpu: "RFC8482"}}
+	} else if local := r.localAnswer(&q); local != nil {
+		ans = local
 	} else {
 		key := cacheKey(&q)
 		cached, state := r.get(key)
@@ -404,6 +407,9 @@ func (r *Resolver) exchange(ctx context.Context, wire []byte, client string, tcp
 			}
 		} else {
 			b, err := r.resolveWait(ctx, key, q.Copy(), state == 2, client)
+			if errors.Is(err, errClientBusy) {
+				r.stats.busy.Add(1)
+			}
 			if err != nil {
 				if state == 2 {
 					ans = cached

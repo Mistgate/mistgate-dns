@@ -896,6 +896,9 @@ func TestOneClientCannotHoldEverySlot(t *testing.T) {
 	if len(r.slots) != maxClientBusy {
 		t.Errorf("%d slots taken", len(r.slots))
 	}
+	if n := r.Stats().Busy; n != 1 {
+		t.Errorf("%d refused for their client counted, want 1", n)
+	}
 	wg.Add(1)
 	go func() { defer wg.Done(); ask(2000, "another") }()
 	for deadline := time.Now().Add(5 * time.Second); len(r.slots) != maxClientBusy+1; time.Sleep(time.Millisecond) {

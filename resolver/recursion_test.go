@@ -195,13 +195,14 @@ func (z *fakeZone) delegate(child string, ttl uint32, refs ...nsGlue) *fakeZone 
 
 func (z *fakeZone) soa(ttl uint32) dns.RR {
 	ns := "ns." + z.origin
+	mbox := "host." + z.origin
 	if z.origin == "." {
-		ns = "a.root-servers.net."
+		ns, mbox = "a.root-servers.net.", "host."
 	}
 	return &dns.SOA{
 		Hdr:     dns.RR_Header{Name: z.origin, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: ttl},
 		Ns:      dns.Fqdn(ns),
-		Mbox:    dns.Fqdn("host." + z.origin),
+		Mbox:    dns.Fqdn(mbox),
 		Serial:  1,
 		Refresh: 3600,
 		Retry:   600,
