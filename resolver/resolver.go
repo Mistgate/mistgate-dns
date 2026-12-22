@@ -841,7 +841,9 @@ func (r *Resolver) recursive(ctx context.Context, q *dns.Msg) (*dns.Msg, error) 
 	r.stats.recursions.Add(1)
 	m, err := r.recurseSoft(ctx, q)
 	ok := err == nil && m != nil && m.Rcode != dns.RcodeServerFailure && m.Rcode != dns.RcodeRefused
-	r.rec.breaker.record(time.Now(), !ok)
+	if r.rec.breaker.record(time.Now(), !ok) && len(r.opts.Fallback) > 0 {
+		go r.checkRecursion()
+	}
 	if ok {
 		return m, nil
 	}
@@ -853,6 +855,13 @@ func (r *Resolver) recursive(ctx context.Context, q *dns.Msg) (*dns.Msg, error) 
 	}
 	r.stats.fallbacks.Add(1)
 	return r.fallback(ctx, q)
+}
+
+// checkRecursion looks up a name of our own, and trips the breaker when that fails too.
+func (r *Resolver) checkRecursion() {
+	if m, err := r.recurseSoft(context.Background(), randomQuestion()); !usable(m, err) {
+		r.rec.breaker.trip(time.Now())
+	}
 }
 
 func (r *Resolver) skipRecursion() bool {

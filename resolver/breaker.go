@@ -9,11 +9,12 @@ import (
 var (
 	breakerWindow = 30 * time.Second // recursions are counted over this window
 	breakerHold   = 60 * time.Second // recursion is skipped for this long once the breaker trips
+	breakerCheck  = 5 * time.Second  // recursion is checked no more often than this while lookups fail
 )
 
 const (
 	breakerMin     = 20 // recursions needed in the window before the breaker may trip
-	breakerPercent = 50 // trip when more than this share of them failed
+	breakerPercent = 50 // check recursion when more than this share of them failed
 	breakerSlots   = 30 // the window is kept as this many time slots, so a record costs O(slots), not O(queries)
 )
 
@@ -26,6 +27,7 @@ type breaker struct {
 		total, failed int
 	}
 	until time.Time
+	next  time.Time // when recursion may be checked again
 	trips uint64
 }
 
@@ -36,8 +38,10 @@ func (b *breaker) open(now time.Time) bool {
 	return !now.Before(b.until)
 }
 
-// record notes one recursion outcome and trips the breaker when the window holds enough recent failures.
-func (b *breaker) record(now time.Time, failed bool) {
+// record notes one recursion outcome and says whether recursion has to be checked: the window holds enough recent
+// failures, and nobody was told so lately. The failures alone prove nothing: one client asking for the names of a broken
+// zone makes any number of them, and recursion is skipped for everyone.
+func (b *breaker) record(now time.Time, failed bool) (check bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	width := breakerWindow / breakerSlots
@@ -60,10 +64,19 @@ func (b *breaker) record(now time.Time, failed bool) {
 			failures += b.slots[i].failed
 		}
 	}
-	if total >= breakerMin && failures*100 > total*breakerPercent && !now.Before(b.until) {
-		b.until = now.Add(breakerHold)
-		b.trips++
+	if total < breakerMin || failures*100 <= total*breakerPercent || now.Before(b.until) || now.Before(b.next) {
+		return false
 	}
+	b.next = now.Add(breakerCheck)
+	return true
+}
+
+// trip skips recursion from now on, for breakerHold.
+func (b *breaker) trip(now time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.until = now.Add(breakerHold)
+	b.trips++
 }
 
 func (b *breaker) count() uint64 {
