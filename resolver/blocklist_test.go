@@ -10,7 +10,7 @@ import (
 	"github.com/miekg/dns"
 )
 
-func list(t testing.TB, lines ...string) *Blocklist {
+func listOf(t testing.TB, lines ...string) *Blocklist {
 	t.Helper()
 	l, err := ReadBlocklist(strings.NewReader(blocklistHeader + "\n" + strings.Join(lines, "\n") + "\n"))
 	if err != nil {
@@ -46,7 +46,7 @@ func TestReadBlocklistRefuses(t *testing.T) {
 }
 
 func TestBlocklistNames(t *testing.T) {
-	l := list(t, "# comment", "ads.example", "example.com", "deep.good.example", "a_b.xn--p1ai", "@cdn.example.com", "@good.example")
+	l := listOf(t, "# comment", "ads.example", "example.com", "deep.good.example", "a_b.xn--p1ai", "@cdn.example.com", "@good.example")
 	for _, tc := range []struct {
 		name             string
 		blocked, allowed bool
@@ -97,7 +97,7 @@ func TestBlockedAnswer(t *testing.T) {
 		w.WriteMsg(answer(q, 60))
 	}))
 	r := New(Options{Upstreams: []string{addr}, CacheBytes: 1 << 20})
-	l := list(t, "ads.example", "x.localhost")
+	l := listOf(t, "ads.example", "x.localhost")
 	for qtype, want := range map[uint16]string{dns.TypeA: "0.0.0.0", dns.TypeAAAA: "::", dns.TypeHTTPS: "", dns.TypeTXT: "", dns.TypeCNAME: ""} {
 		m := blocking(t, r, l, "Www.Ads.example.", qtype)
 		if m.Rcode != dns.RcodeSuccess || m.Question[0].Name != "Www.Ads.example." {
@@ -147,7 +147,7 @@ func TestBlockingAndCache(t *testing.T) {
 		w.WriteMsg(m)
 	}))
 	r := New(Options{Upstreams: []string{addr}, CacheBytes: 1 << 20})
-	l := list(t, "ads.example", "@shop.example")
+	l := listOf(t, "ads.example", "@shop.example")
 	for _, name := range []string{"ads.example.", "metrics.site.example."} {
 		for step := range 2 {
 			if m := blocking(t, r, l, name, dns.TypeA); !isBlocked(m) || m.Answer[0].Header().Name != name {
@@ -171,7 +171,7 @@ func TestBlockedCNAMEInRecursion(t *testing.T) {
 	r := New(l.options(l.serveAt(rootIP, newZone(".").
 		delegate("site.", 300, nsGlue{"ns.site.", siteIP}).
 		delegate("ads.", 300, nsGlue{"ns.ads.", adsIP}))))
-	blocked := list(t, "track.ads")
+	blocked := listOf(t, "track.ads")
 	for step := range 2 { // from the servers, then from the cache
 		if m := blocking(t, r, blocked, "metrics.site.", dns.TypeA); !isBlocked(m) {
 			t.Errorf("step %d, a chain to a blocked name: %v", step, m)
