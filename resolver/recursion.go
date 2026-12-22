@@ -427,7 +427,7 @@ func (w *walker) exchange(server netip.AddrPort, name string, qtype, qclass uint
 		// authentic and the server is remembered as not echoing the case.
 		// A failed TCP retry proves nothing, and a TCP answer that echoes its
 		// case shows the server is fine.
-		return w.overTCP(server, name, qtype, qclass)
+		return w.confirm(server, name, qtype, qclass)
 	}
 	if err == nil && m.Rcode == dns.RcodeFormatError {
 		m, err = w.query(server, "udp", name, qtype, qclass, false)
@@ -440,9 +440,16 @@ func (w *walker) exchange(server netip.AddrPort, name string, qtype, qclass uint
 	}
 	if doubtful(m) {
 		// If TCP fails the UDP answer is not used at all: another server or the fallback is asked instead.
-		if m, err = w.overTCP(server, name, qtype, qclass); err != nil {
-			return nil, fmt.Errorf("%w: %w", errCut, err)
-		}
+		return w.confirm(server, name, qtype, qclass)
+	}
+	return m, nil
+}
+
+// confirm asks again over TCP after a UDP answer that may be forged. The server did answer, so a failure is errCut.
+func (w *walker) confirm(server netip.AddrPort, name string, qtype, qclass uint16) (*dns.Msg, error) {
+	m, err := w.overTCP(server, name, qtype, qclass)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errCut, err)
 	}
 	return m, nil
 }
@@ -738,7 +745,7 @@ func lame(m *dns.Msg, zone, qname string) bool {
 	if m.Rcode != dns.RcodeSuccess {
 		return false
 	}
-	if len(m.Answer) > 0 || hasSOA(m) || m.Authoritative {
+	if len(m.Answer) > 0 || hasSOA(m) || (m.Authoritative && !hasNS(m.Ns)) {
 		return false
 	}
 	if ns, _ := referral(m, zone, qname); len(ns) > 0 {
