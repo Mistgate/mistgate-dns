@@ -296,7 +296,7 @@ Testler internet ya da özel yetki gerektirmez. Geri döngü adreslerinde (`127.
 | Yerel adlar | [`local_test.go`](resolver/local_test.go) |
 | Öz denetim, `NoRecursion` | [`check_test.go`](resolver/check_test.go) |
 
-**Gerçek kök sunuculardan gerçek adların sorgulanması** ayrı bir testtir. Yalnızca DNS trafiğine müdahale etmeyen bir ağda anlamlıdır:
+**Gerçek kök sunuculardan gerçek adların sorgulanması** ayrı bir testtir. DNS trafiğine müdahale eden bir ağda anlamı yoktur:
 
 ```sh
 RESOLVER_LIVE=1 go test -count=1 -run TestLiveRecursion -v ./resolver
@@ -317,11 +317,11 @@ Aynı çalıştırmada başka 11 sorgu ilk seferde 20 ms ile 1,06 s arasında, �
 
 **Henüz yayımlanmadı.** Mistgate'in `main` dalındaki kod onu şöyle kullanıyor. Panelin sahibi onu her düğüm için ayrı ayrı açacak.
 
-- **Nerede yanıt verir:** VPN tünelinin içinde `192.0.2.53`, reklamların da engellenmesini isteyenler için `192.0.2.54`. Düğüm, engelleme listesini alana kadar ikinci adres hiçbir şeyi engellemez. Bu adresler belgeler için ayrılmıştır ve internette hiçbir yere çıkmaz.
+- **Nerede yanıt verir:** VPN tünelinin içinde `192.0.2.53`, reklamların da engellenmesini isteyenler için `192.0.2.54`. Düğüm engelleme listesini alana kadar ikinci adres hiçbir şeyi engellemez. Bu adresler belgeler için ayrılmıştır ve internette hiçbir yere çıkmaz.
 - **Onu kim alır:** yalnızca DNS ön ayarı bu adresi veren kişiler.
-- **Yedek sunucular:** HTTPS üzerinden Quad9 ve Cloudflare, sonra sunucunun kendi DNS'i. Bu sonuncuya şifresiz sorulur ve sahte yanıt verebilir.
+- **Yedek sunucular:** HTTPS üzerinden Quad9 ve Cloudflare, sonra sunucunun kendi DNS'i. Bu sonuncuya şifresiz sorulur ve o, sahte yanıt verebilir.
 - **Panelde düğüm için ayarlanan DNS sunucuları** özyinelemenin ve yedek sunucuların yerini alır (`Upstreams`): düğümün kendisinin yanıtlamadığı her sorgu onlara gider. Adreste 853 numaralı port (DNS over TLS) yoksa onlara şifresiz sorulur.
-- **Sonradan kapatılırsa:** çözümleyicinin adresi insanların aboneliklerinde zaten yer alıyor olabilirse düğüm yanıt vermeyi sürdürür, ama hiçbir şeyi engellemez ve yalnızca iletir. Adlar o zaman panelde ayarlanan sunuculara, yoksa Quad9 ve Cloudflare'a gider: HTTPS üzerinden, o çalışmazsa şifresiz. Sunucunun kendi DNS'i en sonda gelir ve ona her zaman şifresiz sorulur.
+- **Sonradan kapatılırsa:** çözümleyicinin adresi insanların aboneliklerinde zaten yer alma olasılığı varsa düğüm yanıt vermeyi sürdürür, ama hiçbir şeyi engellemez ve yalnızca iletir. Adlar o zaman panelde ayarlanan sunuculara, yoksa Quad9 ve Cloudflare'a gider: HTTPS üzerinden, o çalışmazsa şifresiz. Sunucunun kendi DNS'i en sonda gelir ve ona her zaman şifresiz sorulur.
 - **Önbellek:** sunucu belleğinin 1/32'si, 8 ile 64 MiB arası.
 - **Engelleme listesi:** panel, HaGeZi Multi NORMAL, AdGuard DNS filter ve sahibin kurallarından bir liste oluşturur ve düğümlere dağıtır.
 
