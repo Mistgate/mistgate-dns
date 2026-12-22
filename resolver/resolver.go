@@ -452,6 +452,7 @@ func (r *Resolver) exchange(ctx context.Context, wire []byte, client string, tcp
 	}
 	ans.Id = q.Id
 	ans.Question = append([]dns.Question(nil), q.Question...)
+	ownersAsAsked(ans, q.Question[0].Name)
 	ans.Authoritative = false
 	ans.RecursionAvailable = true
 	ans.AuthenticatedData = ans.AuthenticatedData && (do || q.AuthenticatedData)
@@ -725,6 +726,8 @@ func (r *Resolver) resolve(ctx context.Context, k [32]byte, q *dns.Msg, prefetch
 	// The leader works for every waiter, so one client going away must not cancel it.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queryTimeout)
 	defer cancel()
+	// The answer is for everyone, so it does not keep the case that one client asked with.
+	q.Question[0].Name = strings.ToLower(q.Question[0].Name)
 	var m *dns.Msg
 	if len(r.opts.Upstreams) > 0 {
 		m, f.err = r.forwardAll(ctx, q)
