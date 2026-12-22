@@ -43,7 +43,7 @@ That moves trust, it does not remove it. This is who still sees what:
 | Who | What they see |
 |---|---|
 | The root servers | The node's address and, for most names, only the last label: `com`, not `www.example.com` |
-| The servers of a zone | The node's address and the name down to their own level: those of `com` see `example.com`, those of `example.com` see `www.example.com`. Not the person's address: it is not sent, and EDNS Client Subnet is removed from queries |
+| The servers of a zone | The node's address and, for most names, one label more than their own zone: those of `com` see `example.com`, those of `example.com` see `www.example.com`. Not the person's address: it is not sent, and EDNS Client Subnet is removed from queries |
 | The node's hosting provider and the networks on the way | Queries to root and zone servers in the clear, on port 53. The same for a server you set as plain DNS |
 | Servers in `Fallback` and `Upstreams` | The node's address and the full name, for the queries that go to them |
 | Other people on the node | Not who asked, but that somebody asked for a name recently: the cache is shared, and an answer from it is faster and has a shorter TTL |
@@ -76,7 +76,7 @@ flowchart TD
     D -- no --> S["Stored in the cache"]
     D -- yes --> T["Asked again over TCP"]
     T -- "answer over TCP" --> S
-    T -- "no answer over TCP<br/>from two servers" --> F["Fallback servers"]
+    T -- "no answer over TCP, from this<br/>or another server" --> F["Fallback servers"]
     W -- "failed, or over 1.5 s" --> F
     F -- answer --> S
     F -- "no answer" --> E["Expired answer if there is one,<br/>else SERVFAIL"]
@@ -108,7 +108,7 @@ The block list step is there only when the caller passes a list. The diagram lea
 - **No name servers in private networks:** a zone cannot point the node at private, loopback and other special addresses.
 - **Fallback servers too:** a "no such name" without SOA from one of them counts only when no other knows better.
 
-**These checks catch blind guesses and crude forgeries only.** Someone on the way who sees the query can forge a UDP answer that passes all of them, or a referral to name servers of their own. Someone who can change TCP connections passes the TCP check too. Only DNSSEC would catch that, and it is [not validated](#what-it-does-not-do). A fallback server over HTTPS or TLS is not used to check recursion, only instead of it.
+**These checks catch blind guesses and crude forgeries only.** Someone on the way who sees the query can forge a UDP answer that passes all of them, or a referral to name servers of their own. Someone who can change TCP connections passes the TCP check too. Recursion could catch that only with DNSSEC, for signed zones, and it is [not validated](#what-it-does-not-do). A fallback server over HTTPS or TLS is not used to check recursion, only instead of it.
 
 ### Cache
 
@@ -213,7 +213,7 @@ One `Resolver` serves any number of goroutines. It needs no closing.
 Good to know:
 
 - **No errors from the three `Exchange` calls.** A failed lookup is an answer with SERVFAIL, so check `Rcode`.
-- **`ctx` does not cut a lookup short.** Others may be waiting for the same one, so it goes on for up to 5 seconds, plus up to a second of waiting for a turn.
+- **Cancelling `ctx` does not stop a lookup that has started:** others may be waiting for it. The call that started it can take up to 5 seconds, whatever its deadline. Calls that only wait return at once.
 - **Names in answers may come in mixed case,** like `eXaMPle.com`. DNS names are compared without regard to case.
 
 ### Options
@@ -234,7 +234,7 @@ A server in `Fallback` and `Upstreams` is an IP address, never a name. `New` doe
 | Form | Transport |
 |---|---|
 | `https://9.9.9.9/dns-query` | DNS over HTTPS; the certificate has to be valid for the address |
-| `9.9.9.9:853` | DNS over TLS, on port 853 only; the same |
+| `9.9.9.9:853` | DNS over TLS, only on port 853; the certificate has to be valid for the address |
 | `9.9.9.9` or `9.9.9.9:53` | Plain DNS, TCP first, then UDP |
 
 ### Counters
@@ -322,8 +322,8 @@ In the same run 11 other queries took from 20 ms to 1.06 s the first time and un
 - **Where it answers:** `192.0.2.53` inside the VPN tunnel, and `192.0.2.54` for those who also want ads blocked. Until the node has received its list, the second one blocks nothing. These addresses are reserved for documentation and lead nowhere on the internet.
 - **Who gets it:** only people whose DNS preset hands out that address.
 - **Fallback servers:** Quad9 and Cloudflare over HTTPS, then the DNS of the server itself. That last one is asked in the clear and may forge answers.
-- **DNS servers set for the node in the panel** replace all this: there is no recursion then, and those servers see every name (`Upstreams`).
-- **Switched off later:** a node whose resolver address may be in people's subscriptions goes on answering, but blocks nothing and only forwards. All names then go to Quad9, Cloudflare or the server's own DNS, or to the servers set in the panel; without encryption if HTTPS does not work.
+- **DNS servers set for the node in the panel** replace recursion and the fallback servers (`Upstreams`): they get every query the node does not answer itself. They are asked in the clear, unless the address has port 853 (DNS over TLS).
+- **Switched off later:** if the resolver's address may already be in people's subscriptions, the node goes on answering, but blocks nothing and only forwards. Names then go to the servers set in the panel or, if there are none, to Quad9 and Cloudflare: over HTTPS, and in the clear if that does not work. The server's own DNS comes last, always in the clear.
 - **Cache:** 1/32 of the server's memory, from 8 to 64 MiB.
 - **Block list:** the panel builds one from HaGeZi Multi NORMAL, the AdGuard DNS filter and the owner's rules, and hands it to the nodes.
 
