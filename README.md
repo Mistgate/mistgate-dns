@@ -214,7 +214,6 @@ Good to know:
 
 - **No errors from the three `Exchange` calls.** A failed lookup is an answer with SERVFAIL, so check `Rcode`.
 - **Cancelling `ctx` does not stop a lookup that has started:** others may be waiting for it. The call that started it can take up to 5 seconds, whatever its deadline. Calls that only wait return at once.
-- **Names in answers may come in mixed case,** like `eXaMPle.com`. DNS names are compared without regard to case.
 
 ### Options
 
