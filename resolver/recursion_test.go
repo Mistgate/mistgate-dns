@@ -2116,26 +2116,48 @@ func TestAuthoritativeNODATAWithoutSOA(t *testing.T) {
 // Someone forges UDP and cuts TCP to every server of a zone: two of them are tried, none is marked down.
 func TestCutPathIsGivenUpEarly(t *testing.T) {
 	setFastTimeouts(t)
-	l := newLab(t)
-	var asked atomic.Int32
-	var roots []string
-	for i := 0; i < 5; i++ {
-		roots = append(roots, onPath(l, true, func(q *dns.Msg) *dns.Msg {
-			asked.Add(1)
-			return response(q, dns.RcodeNameError)
-		}))
-	}
-	r := New(l.options(roots...))
-	if m := resolve(t, r, "blocked.", dns.TypeA); m.Rcode != dns.RcodeServerFailure {
-		t.Errorf("%v", m)
-	}
-	if n := asked.Load(); n != 2 {
-		t.Errorf("%d servers asked, want 2", n)
-	}
-	for _, a := range roots {
-		if r.rec.isDown(netip.MustParseAddrPort(a)) {
-			t.Errorf("%s answered and is marked down", a)
+	const name = "averylongnamesothatitscasechanges."
+	for kind, forge := range map[string]func(q *dns.Msg) *dns.Msg{
+		"no such name": func(q *dns.Msg) *dns.Msg { return response(q, dns.RcodeNameError) },
+		"the question in lower case": func(q *dns.Msg) *dns.Msg {
+			q.Question[0].Name = strings.ToLower(q.Question[0].Name)
+			return answer(q, 60)
+		},
+	} {
+		l := newLab(t)
+		var asked atomic.Int32
+		var roots []string
+		for i := 0; i < 5; i++ {
+			roots = append(roots, onPath(l, true, func(q *dns.Msg) *dns.Msg {
+				asked.Add(1)
+				return forge(q)
+			}))
 		}
+		r := New(l.options(roots...))
+		if m := resolve(t, r, name, dns.TypeA); m.Rcode != dns.RcodeServerFailure {
+			t.Errorf("%s: %v", kind, m)
+		}
+		if n := asked.Load(); n != 2 {
+			t.Errorf("%s: %d servers asked, want 2", kind, n)
+		}
+		for _, a := range roots {
+			if r.rec.isDown(netip.MustParseAddrPort(a)) {
+				t.Errorf("%s: %s answered and is marked down", kind, a)
+			}
+		}
+	}
+}
+
+// AA on an answer that only names the zone's own servers says nothing about the name.
+func TestLameWithAA(t *testing.T) {
+	ns := &dns.NS{Hdr: dns.RR_Header{Name: "z.", Rrtype: dns.TypeNS, Class: dns.ClassINET}, Ns: "ns.z."}
+	m := &dns.Msg{MsgHdr: dns.MsgHdr{Authoritative: true}, Ns: []dns.RR{ns}}
+	if !lame(m, "z.", "www.z.") {
+		t.Error("taken for an answer")
+	}
+	m.Ns = nil
+	if lame(m, "z.", "www.z.") {
+		t.Error("an empty authoritative answer is called lame")
 	}
 }
 
