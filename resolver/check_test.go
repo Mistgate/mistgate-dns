@@ -2,26 +2,26 @@ package resolver
 
 import (
 	"context"
-	"errors"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
 )
 
-// forwarder answers every A query with 192.0.2.1 and says that there is no name under com.
-func forwarder(t *testing.T) (string, *atomic.Int32) {
-	var asked atomic.Int32
+// forwarder answers every A query with 192.0.2.1 and says that there is no name under com. names is called with each name.
+func forwarder(t *testing.T, names func(string)) string {
 	return server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
-		asked.Add(1)
+		if names != nil {
+			names(q.Question[0].Name)
+		}
 		m := answer(q, 60)
 		if strings.HasSuffix(strings.ToLower(q.Question[0].Name), ".com.") {
 			m.Answer, m.Rcode, m.Ns = nil, dns.RcodeNameError, []dns.RR{newZone("com.").soa(60)}
 		}
 		w.WriteMsg(m)
-	})), &asked
+	}))
 }
 
 func TestNoRecursionAsksForwardersOnly(t *testing.T) {
@@ -33,7 +33,7 @@ func TestNoRecursionAsksForwardersOnly(t *testing.T) {
 		m.SetRcode(q, dns.RcodeNameError)
 		w.WriteMsg(m)
 	}))
-	good, _ := forwarder(t)
+	good := forwarder(t, nil)
 	opts := l.options(root)
 	opts.NoRecursion, opts.Fallback = true, []string{liar, good}
 	r := New(opts)
@@ -50,6 +50,19 @@ func TestNoRecursionAsksForwardersOnly(t *testing.T) {
 	if s := r.Stats(); s.Recursions != 0 || s.Fallbacks != 1 {
 		t.Errorf("%d recursions, %d fallbacks", s.Recursions, s.Fallbacks)
 	}
+	// Nobody to ask is no reason to ask the root.
+	alone := l.options(root)
+	alone.NoRecursion = true
+	r = New(alone)
+	if m := resolve(t, r, "www.example.", dns.TypeA); m.Rcode != dns.RcodeServerFailure {
+		t.Errorf("without forwarders: %v", m)
+	}
+	if _, err := r.Check(context.Background()); err == nil {
+		t.Error("the check passes without forwarders")
+	}
+	if n := asked.Load(); n != 0 {
+		t.Errorf("the root was asked %d times in the end", n)
+	}
 }
 
 func TestCheck(t *testing.T) {
@@ -59,7 +72,7 @@ func TestCheck(t *testing.T) {
 	l.serveAt(comIP, newZone("com."))
 	alive := l.serveAt(l.reserve(), newZone(".").delegate("com.", 300, nsGlue{"ns.com.", comIP}))
 	silent, _ := l.blackhole(l.reserve())
-	good, _ := forwarder(t)
+	good := forwarder(t, nil)
 	dead, _ := l.blackhole(l.reserve())
 	for _, tc := range []struct {
 		name     string
@@ -92,11 +105,37 @@ func TestCheck(t *testing.T) {
 		if waited := tc.root == silent && tc.opts.Upstreams == nil; waited && c.Took < recursionTimeout {
 			t.Errorf("%s: silent roots took %v", tc.name, c.Took)
 		}
+		for _, slot := range r.rec.breaker.slots {
+			if slot.total != 0 {
+				t.Errorf("%s: the check counts for the breaker", tc.name)
+			}
+		}
 		after := r.Stats()
 		after.UpstreamErrors = before.UpstreamErrors
 		if after != before {
 			t.Errorf("%s: the counters moved: %+v", tc.name, after)
 		}
+	}
+}
+
+// The check goes past the cache, and past those of the forwarders: each asks for another name.
+func TestCheckAsksForANewNameEachTime(t *testing.T) {
+	var mu sync.Mutex
+	names := make(map[string]bool)
+	r := New(Options{CacheBytes: 1 << 20, Upstreams: []string{forwarder(t, func(name string) {
+		mu.Lock()
+		defer mu.Unlock()
+		names[strings.ToLower(name)] = true
+	})}})
+	for range 3 {
+		if _, err := r.Check(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(names) != 3 {
+		t.Errorf("3 checks asked for %d names", len(names))
 	}
 }
 
@@ -106,7 +145,11 @@ func TestCheckEndsWithItsContext(t *testing.T) {
 	r := New(Options{Upstreams: []string{dead}})
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := r.Check(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("error %v", err)
+	start := time.Now()
+	if _, err := r.Check(ctx); err == nil {
+		t.Error("nobody answered and the check passes")
+	}
+	if took := time.Since(start); took > 1400*time.Millisecond { // one attempt of a forwarder alone is 1.5 s
+		t.Errorf("it took %v", took)
 	}
 }

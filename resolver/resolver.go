@@ -723,7 +723,7 @@ func (r *Resolver) resolve(ctx context.Context, k [32]byte, q *dns.Msg, prefetch
 		return nil, f.err
 	}
 	// The leader works for every waiter, so one client going away must not cancel it.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queryTimeout)
 	defer cancel()
 	var m *dns.Msg
 	if len(r.opts.Upstreams) > 0 {
@@ -743,6 +743,9 @@ func (r *Resolver) resolve(ctx context.Context, k [32]byte, q *dns.Msg, prefetch
 	f.wire = pack(m)
 	return f.wire, nil
 }
+
+// queryTimeout is how long a query may look for its answer. Forwarders share what is left of it.
+const queryTimeout = 5 * time.Second
 
 // usable says whether a forwarder's answer is about the name rather than about the forwarder.
 func usable(m *dns.Msg, err error) bool {
@@ -858,21 +861,20 @@ func (r *Resolver) skipRecursion() bool {
 
 // Check is what Resolver.Check found.
 type Check struct {
-	Fallback bool // recursion does not answer or is skipped after many failures: the fallback forwarders answered
+	Fallback bool // recursion does not answer or is skipped after many failures: the fallback forwarders were asked
 	Took     time.Duration
 }
 
 // Check asks for a random name under com, as a client would get it but past the cache, and says how that went. An error
-// means that nobody answered; it is that of ctx when the time ran out. The counters do not change.
+// means that nobody answered. Of the counters only UpstreamErrors may change.
 func (r *Resolver) Check(ctx context.Context) (c Check, err error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout) // no longer than a client gets
+	defer cancel()
 	start := time.Now()
 	defer func() {
 		if recover() != nil {
 			r.stats.panics.Add(1)
 			err = errors.New("resolver panic")
-		}
-		if err != nil && ctx.Err() != nil {
-			err = ctx.Err()
 		}
 		c.Took = time.Since(start)
 	}()
