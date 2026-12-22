@@ -96,3 +96,47 @@ func TestUnknownTLDIsAskedForOnce(t *testing.T) {
 		t.Errorf("the root was asked %q, answer %v", asked, m)
 	}
 }
+
+// A public name may point into a local zone, with a CNAME or with the name of its name server. Nobody outside is asked.
+func TestLocalNamesInChainsStayOnTheNode(t *testing.T) {
+	l := newLab(t)
+	var mu sync.Mutex
+	var asked []string
+	rootIP, testIP := l.reserve(), l.reserve()
+	root := newZone(".").delegate("test.", 300, nsGlue{"ns.test.", testIP})
+	l.serveAt(testIP, newZone("test.").
+		cname("printer.test.", "Printer.LAN.", 300).
+		cname("ddr.test.", "_dns.resolver.arpa.", 300).
+		delegate("child.test.", 300, nsGlue{"ns.home.arpa.", ""}))
+	r := New(l.options(l.serveAt(rootIP, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		mu.Lock()
+		asked = append(asked, strings.ToLower(q.Question[0].Name))
+		mu.Unlock()
+		root.ServeDNS(w, q)
+	}))))
+	for _, tc := range []struct {
+		name, zone string
+		rcode      int
+	}{
+		{"printer.test.", "lan.", dns.RcodeNameError},
+		{"ddr.test.", "resolver.arpa.", dns.RcodeSuccess},
+	} {
+		m := resolve(t, r, tc.name, dns.TypeA)
+		if m.Rcode != tc.rcode || len(m.Answer) != 1 || m.Answer[0].Header().Rrtype != dns.TypeCNAME || len(m.Ns) != 1 || m.Ns[0].Header().Name != tc.zone {
+			t.Errorf("%s: %v", tc.name, m)
+		}
+	}
+	if m := resolve(t, r, "www.child.test.", dns.TypeA); m.Rcode != dns.RcodeServerFailure {
+		t.Errorf("a zone whose only server has a local name: %v", m)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, name := range asked {
+		if name != "test." && !strings.HasSuffix(name, ".test.") {
+			t.Errorf("the root was asked for %s", name)
+		}
+	}
+	if len(asked) == 0 {
+		t.Error("the root was not asked at all")
+	}
+}
