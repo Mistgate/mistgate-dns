@@ -45,7 +45,7 @@ func (l *lab) serveAt(ip string, handler dns.Handler) string {
 	var lis net.Listener
 	var pc net.PacketConn
 	var err error
-	for i := 0; i < 64; i++ {
+	for i := 0; i < 2000; i++ {
 		lis, err = net.Listen("tcp", net.JoinHostPort(ip, "0"))
 		if err != nil {
 			continue
@@ -90,7 +90,7 @@ func (l *lab) blackhole(ip string) (string, *atomic.Int32) {
 	var pc net.PacketConn
 	var lis net.Listener
 	var err error
-	for i := 0; i < 64; i++ {
+	for i := 0; i < 2000; i++ {
 		if lis, err = net.Listen("tcp", net.JoinHostPort(ip, "0")); err != nil {
 			continue
 		}

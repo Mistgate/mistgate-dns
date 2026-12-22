@@ -76,6 +76,8 @@ type Resolver struct {
 	flightMu  sync.Mutex
 	slots     chan struct{}
 	dohs      map[string]*http.Client // one per DoH upstream, so HTTP/2 connections are reused
+	dead      *expiryMap              // forwarders that do not answer, asked last for a while
+	probing   sync.Map                // forwarders being checked right now
 	stats     counters
 	rec       *recursor
 }
@@ -87,7 +89,7 @@ func New(opts Options) *Resolver {
 	if opts.Dial == nil {
 		opts.Dial = (&net.Dialer{}).DialContext
 	}
-	r := &Resolver{opts: opts, buckets: make(map[[32]byte]bucket), busy: make(map[[32]byte]int), flights: make(map[[32]byte]*flight), slots: make(chan struct{}, 512)}
+	r := &Resolver{opts: opts, buckets: make(map[[32]byte]bucket), busy: make(map[[32]byte]int), flights: make(map[[32]byte]*flight), slots: make(chan struct{}, 512), dead: newExpiryMap(stateMax)}
 	r.rec = newRecursor(&r.opts)
 	if opts.CacheBytes < 0 {
 		opts.CacheBytes = 0
@@ -667,12 +669,54 @@ func (r *Resolver) resolve(ctx context.Context, k [32]byte, q *dns.Msg, prefetch
 	return f.wire, nil
 }
 
+// forwarders returns list with those that were found dead last, so that they do not cost every query their timeout.
+func (r *Resolver) forwarders(list []string) []string {
+	var alive, dead []string
+	for _, up := range list {
+		if r.dead.live(up, time.Now()) {
+			dead = append(dead, up)
+		} else {
+			alive = append(alive, up)
+		}
+	}
+	return append(alive, dead...)
+}
+
+// deadFor is how long a forwarder that does not answer is asked last.
+const deadFor = 30 * time.Second
+
+// check asks a forwarder that failed a query about the root, in the background, and remembers it when that fails too. The
+// failed query itself proves nothing: a client with a domain of its own can make any forwarder run out of time.
+func (r *Resolver) check(up string) {
+	if _, busy := r.probing.LoadOrStore(up, true); busy {
+		return
+	}
+	go func() {
+		defer r.probing.Delete(up)
+		defer func() {
+			if recover() != nil {
+				r.stats.panics.Add(1)
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		q := new(dns.Msg)
+		q.SetQuestion(".", dns.TypeNS)
+		if _, err := r.forward(ctx, up, q); err != nil {
+			r.dead.set(up, time.Now().Add(deadFor))
+		}
+	}()
+}
+
 // forwardAll sends the query to the configured upstreams in order.
 func (r *Resolver) forwardAll(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
-	for _, up := range r.opts.Upstreams {
+	for _, up := range r.forwarders(r.opts.Upstreams) {
 		m, err := r.forward(ctx, up, q)
 		if err == nil && m.Rcode != dns.RcodeServerFailure && m.Rcode != dns.RcodeRefused {
 			return m, nil
+		}
+		if err != nil {
+			r.check(up)
 		}
 		r.stats.upstreamErrors.Add(1)
 	}
@@ -707,9 +751,13 @@ func (r *Resolver) recursive(ctx context.Context, q *dns.Msg) (*dns.Msg, error) 
 func (r *Resolver) fallback(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 	r.stats.fallbacks.Add(1)
 	var negative *dns.Msg
-	for _, up := range r.opts.Fallback {
+	for _, up := range r.forwarders(r.opts.Fallback) {
 		f, ferr := r.forward(ctx, up, q)
-		if ferr != nil || f.Rcode == dns.RcodeServerFailure || f.Rcode == dns.RcodeRefused {
+		if ferr != nil {
+			r.check(up)
+			continue
+		}
+		if f.Rcode == dns.RcodeServerFailure || f.Rcode == dns.RcodeRefused {
 			continue
 		}
 		if !suspiciousNegative(f) {
@@ -805,15 +853,17 @@ func hasSOA(m *dns.Msg) bool {
 	}
 	return false
 }
-func fresh(q *dns.Msg) (*dns.Msg, error) {
-	q = q.Copy()
+
+// fresh is the query a forwarder gets: the client's question and flags, and nothing else of its message. A signature or an
+// EDNS version of the client would make the forwarder refuse, and the refusal would be cached for everyone.
+func fresh(c *dns.Msg) (*dns.Msg, error) {
+	q := &dns.Msg{Question: c.Question}
+	q.Id = c.Id
 	q.RecursionDesired = true
-	if o := q.IsEdns0(); o != nil {
-		o.SetUDPSize(1232)
-		o.Option = nil // the client's cookies, padding and the like are not the upstream's business
-	} else {
-		q.SetEdns0(1232, false)
-	}
+	q.CheckingDisabled = c.CheckingDisabled
+	q.AuthenticatedData = c.AuthenticatedData
+	o := c.IsEdns0()
+	q.SetEdns0(1232, o != nil && o.Do())
 	var b [2]byte
 	for {
 		if _, err := rand.Read(b[:]); err != nil {
