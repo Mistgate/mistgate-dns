@@ -1097,7 +1097,7 @@ func TestDeadForwarderIsAskedLast(t *testing.T) {
 			}
 		}
 		ask(0)
-		for end := time.Now().Add(5 * time.Second); !r.dead.live("192.0.2.1", time.Now()); time.Sleep(time.Millisecond) {
+		for end := time.Now().Add(5 * time.Second); !r.isDead("192.0.2.1"); time.Sleep(time.Millisecond) {
 			if time.Now().After(end) {
 				t.Fatalf("%s: the dead one was not noticed", mode)
 			}
@@ -1107,9 +1107,17 @@ func TestDeadForwarderIsAskedLast(t *testing.T) {
 		if n := dials.Load(); n != before {
 			t.Errorf("%s: %d more tries of the dead one", mode, n-before)
 		}
-		r.dead.set("192.0.2.1", time.Now()) // the time is over
-		if ask(2); dials.Load() == before {
-			t.Errorf("%s: not tried again", mode)
+		// The time is over: it is checked, but the query does not wait for that and it stays last.
+		r.deadMu.Lock()
+		r.dead["192.0.2.1"] = time.Now().Add(-time.Second)
+		r.deadMu.Unlock()
+		if got := r.forwarders([]string{"192.0.2.1", good}); got[0] != good {
+			t.Errorf("%s: a dead one is first again before it answered", mode)
+		}
+		for end := time.Now().Add(5 * time.Second); dials.Load() == before; time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("%s: not checked again", mode)
+			}
 		}
 	}
 }
@@ -1118,7 +1126,7 @@ func TestDeadForwarderIsAskedLast(t *testing.T) {
 func TestClientCannotMakeAForwarderDead(t *testing.T) {
 	probed := make(chan struct{}, 8)
 	first := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
-		if q.Question[0].Name == "." {
+		if strings.HasSuffix(q.Question[0].Name, ".com.") {
 			w.WriteMsg(answer(q, 60))
 			probed <- struct{}{}
 			return
@@ -1162,4 +1170,90 @@ func TestOneCheckOfAForwarderAtATime(t *testing.T) {
 		t.Errorf("%d checks at once", n)
 	}
 	close(release)
+}
+
+// checked waits until no check of key runs.
+func checked(t *testing.T, r *Resolver, key string) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, busy := r.probing.Load(key); !busy {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("the check of %s does not end", key)
+		}
+	}
+}
+
+func TestForwarderComesBackAfterACheck(t *testing.T) {
+	good := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(answer(q, 60)) }))
+	r := New(Options{Upstreams: []string{good}})
+	r.dead[good] = time.Now().Add(-time.Second)
+	if !r.isDead(good) {
+		t.Fatal("alive before the check")
+	}
+	checked(t, r, good)
+	if r.isDead(good) {
+		t.Error("it answered the check and is still dead")
+	}
+}
+
+// A forwarder that answers the check with SERVFAIL has lost its own network.
+func TestForwarderThatOnlyFailsIsDead(t *testing.T) {
+	broken := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(response(q, dns.RcodeServerFailure)) }))
+	good := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(answer(q, 60)) }))
+	r := New(Options{Upstreams: []string{broken, good}})
+	if m := unpack(t, r.Exchange(context.Background(), testQuery(t, 1), "")); len(m.Answer) != 1 {
+		t.Fatal(m)
+	}
+	checked(t, r, broken)
+	if !r.isDead(broken) {
+		t.Error("not noticed")
+	}
+}
+
+// Where TCP to the forwarder is cut and UDP works, only the first name waits for TCP.
+func TestForwarderWithoutTCP(t *testing.T) {
+	good := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(answer(q, 60)) }))
+	var tcp atomic.Int32
+	r := New(Options{Upstreams: []string{good}, Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if network == "tcp" {
+			tcp.Add(1)
+			return nil, errors.New("cut")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}})
+	ask := func(name string) {
+		q := new(dns.Msg)
+		q.SetQuestion(name, dns.TypeA)
+		if m := unpack(t, r.Exchange(context.Background(), pack(q), "")); len(m.Answer) != 1 {
+			t.Fatalf("%s: %v", name, m)
+		}
+	}
+	ask("one.example.")
+	checked(t, r, tcpOnly+good)
+	before := tcp.Load()
+	ask("two.example.")
+	if n := tcp.Load(); before != 2 || n != before {
+		t.Errorf("%d TCP tries for the first name and its check, %d for the second", before, n-before)
+	}
+	if r.isDead(good) {
+		t.Error("the forwarder itself is called dead")
+	}
+}
+
+// FORMERR and the like are about the forwarder, not about the name: the next one is asked.
+func TestForwarderRcodeIsNotAnAnswer(t *testing.T) {
+	odd := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(response(q, dns.RcodeFormatError)) }))
+	good := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(answer(q, 60)) }))
+	for _, opts := range []Options{{Upstreams: []string{odd, good}}, {Fallback: []string{odd, good}, Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if strings.HasSuffix(addr, ":53") {
+			return nil, errors.New("no roots here")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}}} {
+		if m := unpack(t, New(opts).Exchange(context.Background(), testQuery(t, 1), "")); len(m.Answer) != 1 {
+			t.Errorf("%v", m)
+		}
+	}
 }

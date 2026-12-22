@@ -76,8 +76,9 @@ type Resolver struct {
 	flightMu  sync.Mutex
 	slots     chan struct{}
 	dohs      map[string]*http.Client // one per DoH upstream, so HTTP/2 connections are reused
-	dead      *expiryMap              // forwarders that do not answer, asked last for a while
-	probing   sync.Map                // forwarders being checked right now
+	dead      map[string]time.Time    // forwarders that do not answer, asked last, and when to check them again
+	deadMu    sync.Mutex
+	probing   sync.Map // forwarders being checked right now
 	stats     counters
 	rec       *recursor
 }
@@ -89,7 +90,7 @@ func New(opts Options) *Resolver {
 	if opts.Dial == nil {
 		opts.Dial = (&net.Dialer{}).DialContext
 	}
-	r := &Resolver{opts: opts, buckets: make(map[[32]byte]bucket), busy: make(map[[32]byte]int), flights: make(map[[32]byte]*flight), slots: make(chan struct{}, 512), dead: newExpiryMap(stateMax)}
+	r := &Resolver{opts: opts, buckets: make(map[[32]byte]bucket), busy: make(map[[32]byte]int), flights: make(map[[32]byte]*flight), slots: make(chan struct{}, 512), dead: make(map[string]time.Time)}
 	r.rec = newRecursor(&r.opts)
 	if opts.CacheBytes < 0 {
 		opts.CacheBytes = 0
@@ -670,11 +671,16 @@ func (r *Resolver) resolve(ctx context.Context, k [32]byte, q *dns.Msg, prefetch
 	return f.wire, nil
 }
 
-// forwarders returns list with those that were found dead last, so that they do not cost every query their timeout.
+// usable says whether a forwarder's answer is about the name rather than about the forwarder.
+func usable(m *dns.Msg, err error) bool {
+	return err == nil && (m.Rcode == dns.RcodeSuccess || m.Rcode == dns.RcodeNameError)
+}
+
+// forwarders returns list with the dead ones last, so that they do not cost every query their timeout.
 func (r *Resolver) forwarders(list []string) []string {
 	var alive, dead []string
 	for _, up := range list {
-		if r.dead.live(up, time.Now()) {
+		if r.isDead(up) {
 			dead = append(dead, up)
 		} else {
 			alive = append(alive, up)
@@ -683,17 +689,32 @@ func (r *Resolver) forwarders(list []string) []string {
 	return append(alive, dead...)
 }
 
-// deadFor is how long a forwarder that does not answer is asked last.
+// deadFor is how long a dead forwarder is left alone before it is checked again.
 const deadFor = 30 * time.Second
 
-// check asks a forwarder that failed a query about the root, in the background, and remembers it when that fails too. The
+// tcpOnly marks the key of a forwarder address whose TCP is checked rather than the forwarder as a whole.
+const tcpOnly = "tcp|"
+
+// isDead says whether the last check of a forwarder failed. It stays dead until one succeeds, and queries never wait for
+// that: a check that is due runs in the background.
+func (r *Resolver) isDead(key string) bool {
+	r.deadMu.Lock()
+	due, dead := r.dead[key]
+	r.deadMu.Unlock()
+	if dead && time.Now().After(due) {
+		r.check(key)
+	}
+	return dead
+}
+
+// check asks a forwarder that failed a query a question of our own, in the background, and remembers how that went. The
 // failed query itself proves nothing: a client with a domain of its own can make any forwarder run out of time.
-func (r *Resolver) check(up string) {
-	if _, busy := r.probing.LoadOrStore(up, true); busy {
+func (r *Resolver) check(key string) {
+	if _, busy := r.probing.LoadOrStore(key, true); busy {
 		return
 	}
 	go func() {
-		defer r.probing.Delete(up)
+		defer r.probing.Delete(key)
 		defer func() {
 			if recover() != nil {
 				r.stats.panics.Add(1)
@@ -701,10 +722,22 @@ func (r *Resolver) check(up string) {
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		// A random name: a resolver that lost its network still answers what it has in its cache.
 		q := new(dns.Msg)
-		q.SetQuestion(".", dns.TypeNS)
-		if _, err := r.forward(ctx, up, q); err != nil {
-			r.dead.set(up, time.Now().Add(deadFor))
+		q.SetQuestion(fmt.Sprintf("%04x%04x%04x.com.", randomID(), randomID(), randomID()), dns.TypeNS)
+		var m *dns.Msg
+		var err error
+		if addr, ok := strings.CutPrefix(key, tcpOnly); ok {
+			m, err = r.attempt(ctx, "tcp", addr, "", q, 1500*time.Millisecond)
+		} else {
+			m, err = r.forward(ctx, key, q)
+		}
+		r.deadMu.Lock()
+		defer r.deadMu.Unlock()
+		if usable(m, err) {
+			delete(r.dead, key)
+		} else {
+			r.dead[key] = time.Now().Add(deadFor)
 		}
 	}()
 }
@@ -713,12 +746,10 @@ func (r *Resolver) check(up string) {
 func (r *Resolver) forwardAll(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 	for _, up := range r.forwarders(r.opts.Upstreams) {
 		m, err := r.forward(ctx, up, q)
-		if err == nil && m.Rcode != dns.RcodeServerFailure && m.Rcode != dns.RcodeRefused {
+		if usable(m, err) {
 			return m, nil
 		}
-		if err != nil {
-			r.check(up)
-		}
+		r.check(up)
 		r.stats.upstreamErrors.Add(1)
 	}
 	return nil, errors.New("upstreams unavailable")
@@ -754,11 +785,8 @@ func (r *Resolver) fallback(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 	var negative *dns.Msg
 	for _, up := range r.forwarders(r.opts.Fallback) {
 		f, ferr := r.forward(ctx, up, q)
-		if ferr != nil {
+		if !usable(f, ferr) {
 			r.check(up)
-			continue
-		}
-		if f.Rcode == dns.RcodeServerFailure || f.Rcode == dns.RcodeRefused {
 			continue
 		}
 		if !suspiciousNegative(f) {
@@ -828,13 +856,18 @@ func (r *Resolver) forward(ctx context.Context, up string, q *dns.Msg) (*dns.Msg
 	if port == "853" {
 		return r.attempt(ctx, "tcp-tls", addr, host, q, 2500*time.Millisecond)
 	}
-	m, err := r.attempt(ctx, "tcp", addr, host, q, 1500*time.Millisecond)
-	if err == nil {
-		return m, nil
+	noTCP := r.isDead(tcpOnly + addr)
+	if !noTCP {
+		if m, err := r.attempt(ctx, "tcp", addr, host, q, 1500*time.Millisecond); err == nil {
+			return m, nil
+		}
 	}
-	m, err = r.attempt(ctx, "udp", addr, host, q, 1500*time.Millisecond)
+	m, err := r.attempt(ctx, "udp", addr, host, q, 1500*time.Millisecond)
 	if err != nil {
 		return nil, err
+	}
+	if !noTCP {
+		r.check(tcpOnly + addr) // UDP works: is it TCP that does not, or was it this name?
 	}
 	if m.Truncated || ((m.Rcode == dns.RcodeNameError || (m.Rcode == dns.RcodeSuccess && len(m.Answer) == 0)) && !hasSOA(m)) {
 		return r.attempt(ctx, "tcp", addr, host, q, 1500*time.Millisecond)
