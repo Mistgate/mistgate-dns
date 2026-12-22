@@ -507,18 +507,49 @@ func (w *walker) query(server netip.AddrPort, network, name string, qtype, qclas
 		return nil, err
 	}
 	for {
-		m, err := readReply(dc)
+		b, err := dc.ReadMsgHeader(nil)
+		if err != nil {
+			return nil, err
+		}
+		m, err := unpackReply(b)
 		if err != nil {
 			return nil, err
 		}
 		if valid(q, m) {
-			if randomised && m.Question[0].Name != q.Question[0].Name {
-				return m, errCase
+			if randomised {
+				if m.Question[0].Name != q.Question[0].Name {
+					err = errCase
+				}
+				m = plainCase(b, m, q, dns.Fqdn(name))
 			}
-			return m, nil
+			return m, err
 		}
 		if network != "udp" {
 			return nil, errInvalid
+		}
+	}
+}
+
+// plainCase takes our random case (0x20) out of the names of an answer, once it has done its work. b is the message of m,
+// the answer to q, and name is what q asks for before its case was changed. Most names of an answer point at the question
+// instead of repeating it, so the question is written back into the message and that is read again.
+func plainCase(b []byte, m, q *dns.Msg, name string) *dns.Msg {
+	if _, err := dns.PackDomainName(name, b, 12, nil, false); err == nil {
+		if plain, err := unpackReply(b); err == nil && valid(q, plain) {
+			m = plain
+		}
+	}
+	ownersAsAsked(m, name)
+	return m
+}
+
+// ownersAsAsked writes the owners of the records about name the way name is written.
+func ownersAsAsked(m *dns.Msg, name string) {
+	for _, section := range [][]dns.RR{m.Answer, m.Ns, m.Extra} {
+		for _, rr := range section {
+			if h := rr.Header(); strings.EqualFold(h.Name, name) {
+				h.Name = name
+			}
 		}
 	}
 }
