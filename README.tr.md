@@ -49,7 +49,7 @@ Bu, güveni ortadan kaldırmaz, yalnızca başka yere taşır. Kimin hâlâ neyi
 | Düğümdeki diğer kişiler | Kimin sorduğunu değil, birinin bir adı yakın zamanda sorduğunu: önbellek ortaktır ve oradan gelen yanıt daha hızlıdır, TTL'si de daha kısadır |
 | Düğümü işleten | Her şeyi: kütüphane günlük tutmaz, ama onun sürecinde çalışır |
 
-**Bir sorgu, ayarladıysanız yedek sunucuya** şu durumlarda gider:
+**Bir sorgu yedek sunucuya** (ayarladıysanız) şu durumlarda gider:
 
 - özyineleme başarısız olursa ya da 1,5 saniyede yanıt vermezse;
 - [devre kesici](#bir-şeyler-bozulduğunda) özyinelemeyi bir dakikalığına kapatmışsa;
@@ -66,7 +66,7 @@ flowchart TD
     R -- hayır --> L{"Yerel ad mı?<br/>localhost, .lan, .onion, ..."}
     L -- evet --> LA["Burada yanıtlanır"]
     L -- hayır --> B{"Engelleme listesinde mi?"}
-    B -- evet --> BA["0.0.0.0, :: ya da böyle bir kayıt yok"]
+    B -- evet --> BA["0.0.0.0, :: ya da “böyle bir kayıt yok”"]
     B -- hayır --> C{"Önbellekte var mı?"}
     C -- taze --> OUT["CNAME hedefleri engelleme listesinde<br/>kontrol edilir, sonra yanıt"]
     C -- "yok ya da süresi dolmuş" --> W["Özyineleme: kök, sonra TLD, sonra bölge"]
@@ -82,7 +82,7 @@ flowchart TD
     E --> OUT
 ```
 
-Engelleme listesi adımı yalnızca çağıran bir liste verdiğinde vardır. Şemada şunlar yok:
+Engelleme listesi adımı yalnızca çağıran taraf bir liste verdiğinde vardır. Şemada şunlar yok:
 
 - **`Upstreams`:** ayarlıysa o sunucular, "Önbellekte var mı?" ile "Önbelleğe yazılır" arasındaki her şeyin yerini alır.
 - **Devre kesici ve `NoRecursion`:** bunlarla özyineleme atlanır.
@@ -96,17 +96,17 @@ Engelleme listesi adımı yalnızca çağıran bir liste verdiğinde vardır. Ş
 - **Kısaltılmış adlar** (QNAME minimisation, [RFC 9156](https://www.rfc-editor.org/rfc/rfc9156)): her sunucuya kendi bölgesinden bir etiket fazlası sorulur. Böyle bir soruya tuhaf yanıt veren sunucuya tam ad gönderilir. Tek bir aramada 10 kısaltılmış sorgudan sonra yalnızca tam adlar gönderilir.
 - **CNAME ve DNAME zincirleri** ([RFC 6672](https://www.rfc-editor.org/rfc/rfc6672)): en fazla 8 CNAME izlenir. Hedef her zaman kendi bölgesinden yeniden aranır.
 - **Sunucu seçimi:** en hızlı yanıt vermekte olan seçilir. Değişiklikleri fark etmek için yaklaşık her 20 sorgudan biri ikinci en hızlıya gider. Zaman aşımına uğrayan sunucu 30 saniyeliğine, bir bölgeyi reddeden sunucu 5 dakikalığına sıranın sonuna geçer.
-- **Bir bütçe:** tek bir arama 32 sorgu gönderebilir ve 5 saniye sürebilir; her alışveriş için 0,7 saniye. Kötü niyetli bir bölge düğümü sonsuza kadar dolaştıramaz.
+- **Bütçe:** tek bir arama en fazla 32 sorgu gönderebilir ve en fazla 5 saniye sürebilir; her alışveriş en fazla 0,7 saniye. Kötü niyetli bir bölge, düğümü sonsuza kadar dolaştıramaz.
 
 ### Sahte yanıtlara karşı koruma
 
-- **Tahmin etmesi zor** ([RFC 5452](https://www.rfc-editor.org/rfc/rfc5452)): kök ya da bölge sunucusuna giden her sorgu için rastgele bir kimlik ve yeni bir soket kullanılır; addaki harfler de rastgele büyük ya da küçük yazılır (0x20) ve yanıtın bunu aynen tekrarlaması gerekir. Bunu TCP üzerinden de tekrarlamayan sunucuya bir saat boyunca bu olmadan sorulur.
+- **Tahmin etmesi zor** ([RFC 5452](https://www.rfc-editor.org/rfc/rfc5452)): kök ya da bölge sunucusuna giden her sorgu için rastgele bir kimlik ve yeni bir soket kullanılır; addaki harfler de rastgele büyük ya da küçük yazılır (0x20) ve yanıtın bunu aynen tekrarlaması gerekir. Bunu TCP üzerinden de tekrarlamayan sunucuya bir saat boyunca rastgele büyük-küçük harf kullanılmadan sorulur.
 - **TCP üzerinden yeniden sorulur:** büyük-küçük harfleri yanlış olan, yetkili yanıt (authoritative) bayrağı taşımayan ya da SOA kaydı olmadan "böyle bir ad yok" veya "böyle bir kayıt yok" diyen UDP yanıtları için. Sonuncusu, araya sokulan engelleme yanıtlarında yaygındır. Yerine TCP yanıtı kullanılır; TCP yanıtı yoksa UDP yanıtı atılır.
 - **Yalnızca sunucunun sorumlu olduğu şeyler:** bölgesinin dışındaki kayıtlar, ad sunucularının adresleri dahil, yok sayılır.
-- **Özel ağlarda ad sunucusu olmaz:** bir bölge düğümü özel, geri döngü ve diğer özel amaçlı adreslere yönlendiremez.
+- **Özel ağlardaki ad sunucuları kabul edilmez:** bir bölge, düğümü özel, geri döngü ve diğer özel amaçlı adreslere yönlendiremez.
 - **Yedek sunucular için de:** birinden gelen SOA'sız bir "böyle bir ad yok" yanıtı yalnızca başka hiçbiri daha iyisini bilmiyorsa geçerlidir.
 
-**Bu denetimler yalnızca kör tahminleri ve kaba sahtecilikleri yakalar.** Yol üzerinde olup sorguyu gören biri, hepsinden geçen sahte bir UDP yanıtı ya da kendi ad sunucularına bir yönlendirme (referral) üretebilir. TCP bağlantılarını değiştirebilen biri TCP denetiminden de geçer. Özyineleme bunu ancak DNSSEC ile, o da imzalı bölgeler için yakalayabilirdi; DNSSEC ise [doğrulanmıyor](#neler-yapmaz). HTTPS ya da TLS üzerinden bir yedek sunucu, özyinelemeyi denetlemek için değil, yalnızca onun yerine kullanılır.
+**Bu denetimler yalnızca kör tahminleri ve kaba sahtecilikleri yakalar.** Yol üzerinde olup sorguyu gören biri, hepsinden geçen sahte bir UDP yanıtı ya da kendi ad sunucularına bir yönlendirme (referral) üretebilir. TCP bağlantılarını değiştirebilen biri TCP denetiminden de geçer. Özyineleme bunu ancak DNSSEC ile, o da imzalı bölgeler için yakalayabilirdi; DNSSEC ise [doğrulanmıyor](#neler-yapmaz). HTTPS ya da TLS üzerinden erişilen bir yedek sunucu, özyinelemeyi denetlemek için değil, yalnızca onun yerine kullanılır.
 
 ### Önbellek
 
@@ -118,7 +118,7 @@ Engelleme listesi adımı yalnızca çağıran bir liste verdiğinde vardır. Ş
 
 ### Listeye göre engelleme
 
-- **Listeyi çağıran getirir**: her sorguyla birlikte `ExchangeBlocking` çağrısına verir. Listesi olan ve olmayan istemciler aynı önbelleği paylaşır.
+- **Listeyi çağıran taraf getirir:** her sorguyla birlikte `ExchangeBlocking` çağrısına verir. Listesi olan ve olmayan istemciler aynı önbelleği paylaşır.
 - **Listedeki bir ad**, altındaki her şeyle birlikte engellenir. Bir istisna (`@name`) de altındaki her şeyi kapsar ve her engelden güçlüdür. İstisnanın CNAME'lerinin nereye gittiği denetlenmez.
 - **CNAME'ler de denetlenir:** listedeki bir ada giden yanıt engellenir; böylece bir izleyici sitenin CNAME'inin arkasına saklanamaz. Bir yanıtta 16'dan fazla CNAME varsa yanıt engellenmiş sayılır.
 - **Yanıt:** A için `0.0.0.0`, AAAA için `::`, diğer her şey için "böyle bir kayıt yok", 60 saniyeliğine.
@@ -136,7 +136,7 @@ ads.example.com
 
 İstemci, çağıranın verdiği herhangi bir addır; Mistgate'te bu bir kişidir, AmneziaWG'de ise tüneldeki bir adres. Boş adın kendine ait sınırı yoktur: programın kendi aramaları içindir.
 
-- **Hız:** ortalama saniyede 50 sorgu, bir anda 200. Bunun üstünde yanıt REFUSED olur.
+- **Hız:** saniyede ortalama 50 sorgu, bir anda en fazla 200. Bunun üstünde yanıt REFUSED olur.
 - **Bekleyen sorgular:** aynı anda 64 tanesi başka sunucuları bekleyebilir. Bir fazlası, varsa süresi dolmuş bir yanıtı hemen alır. Yoksa sırasını en fazla bir saniye bekler, sonra SERVFAIL alır.
 - **Tüm istemciler birlikte:** aynı anda 512 arama. Bunun üstünde hemen SERVFAIL ya da süresi dolmuş yanıt döner.
 - **İleti boyutu:** sorgu için 4096 bayt, sunucudan gelen yanıt için 16384. Açıldığında çok bellek tutacak şekilde hazırlanmış iletiler daha açılmadan reddedilir.
@@ -153,7 +153,7 @@ ads.example.com
 Yalnızca ev ağında anlamı olan ya da hiçbir yerde anlamı olmayan adlar hemen "böyle bir ad yok" diye yanıtlanır. Kök sunucular `printer.lan` adını duymaz. Bu listenin dışındaki bir ad, örneğin tek başına `printer`, onlara ulaşır.
 
 - **Her zaman:** `localhost`, `invalid`, `onion`.
-- **`Upstreams` ayarlı değilse** (bir şirketin kendi sunucuları bunları biliyor olabilir): `local`, `lan`, `home`, `home.arpa`, `internal`, `localdomain` ve özel ve ayrılmış adreslerin ters bölgeleri ([RFC 6303](https://www.rfc-editor.org/rfc/rfc6303), [RFC 7793](https://www.rfc-editor.org/rfc/rfc7793)).
+- **`Upstreams` ayarlı değilse** (bir şirketin kendi sunucuları bunları biliyor olabilir): `local`, `lan`, `home`, `home.arpa`, `internal`, `localdomain` ile özel ve ayrılmış adreslerin ters bölgeleri ([RFC 6303](https://www.rfc-editor.org/rfc/rfc6303), [RFC 7793](https://www.rfc-editor.org/rfc/rfc7793)).
 - **`resolver.arpa`** ([RFC 9462](https://www.rfc-editor.org/rfc/rfc9462)): "böyle bir kayıt yok", çünkü sunulacak şifreli bir adres yok.
 
 ## Hızlı başlangıç
@@ -212,7 +212,7 @@ Bilmekte fayda var:
 
 - **Üç `Exchange` çağrısı hata döndürmez.** Başarısız bir arama SERVFAIL yanıtıdır; bu yüzden `Rcode` değerini kontrol edin.
 - **Yanıtta, sorduğunuz dışındaki adlar bölgelerinin kullandığı büyük-küçük harfleri korur,** örneğin bir CNAME'in hedefi. DNS adlarını büyük-küçük harf ayrımı yapmadan karşılaştırın.
-- **`ctx` iptal edilince başlamış bir arama durmaz:** başkaları onu bekliyor olabilir. Aramayı başlatan çağrı, son tarihi ne olursa olsun 5 saniyeye kadar sürebilir. Yalnızca bekleyen çağrılar hemen döner.
+- **`ctx` iptal edilince başlamış bir arama durmaz:** başkaları onu bekliyor olabilir. Aramayı başlatan çağrı, süre sınırı (deadline) ne olursa olsun 5 saniyeye kadar sürebilir. Yalnızca bekleyen çağrılar hemen döner.
 
 ### Seçenekler
 
@@ -270,13 +270,13 @@ Bilmekte fayda var:
 - **DNS rebinding'e karşı koruma yok:** özel bir adrese işaret eden herkese açık bir ad olduğu gibi yanıtlanır.
 - **`localhost` için yanıt "böyle bir ad yok" olur,** RFC 6761'in önerdiği `127.0.0.1` değil. Sistemler normalde onu kendileri yanıtlar.
 - **ANY sorguları** kısa bir yer tutucu yanıt alır ([RFC 8482](https://www.rfc-editor.org/rfc/rfc8482)); bölge aktarımı desteklenmez.
-- **Kendi bölgeleriniz yok** ve engelleme dışında, seçilen adlar için sabit yanıtlar da yok.
+- **Kendi bölgelerinizi tanımlayamazsınız;** engelleme dışında, seçilen adlar için sabit yanıt da belirleyemezsiniz.
 - **Önbellek yeniden başlatmada kaybolur.**
 
 **Canlı ağlarda kontrol edilmeyenler:**
 
 - bir düğümde gerçek insanların günlük kullanımı;
-- DNS yanıtlarını sahteleyen bir ağ: bu yalnızca testlerde taklit ediliyor;
+- sahte DNS yanıtları veren bir ağ: bu yalnızca testlerde taklit ediliyor;
 - IPv6 üzerinden özyineleme: gerçek adlarla yapılan kontrol IPv4 kullanıyor.
 
 ## Testler
@@ -296,7 +296,7 @@ Testler internet ya da özel yetki gerektirmez. Geri döngü adreslerinde (`127.
 | Yerel adlar | [`local_test.go`](resolver/local_test.go) |
 | Öz denetim, `NoRecursion` | [`check_test.go`](resolver/check_test.go) |
 
-**Gerçek kök sunuculardan gerçek adların sorgulanması** ayrı bir testtir. Yalnızca DNS'i araya girip yakalamayan bir ağda anlamlıdır:
+**Gerçek kök sunuculardan gerçek adların sorgulanması** ayrı bir testtir. Yalnızca DNS trafiğine müdahale etmeyen bir ağda anlamlıdır:
 
 ```sh
 RESOLVER_LIVE=1 go test -count=1 -run TestLiveRecursion -v ./resolver
@@ -317,11 +317,11 @@ Aynı çalıştırmada başka 11 sorgu ilk seferde 20 ms ile 1,06 s arasında, �
 
 **Henüz yayımlanmadı.** Mistgate'in `main` dalındaki kod onu şöyle kullanıyor. Panelin sahibi onu her düğüm için ayrı ayrı açacak.
 
-- **Nerede yanıt verir:** VPN tünelinin içinde `192.0.2.53`, reklamların da engellenmesini isteyenler için `192.0.2.54`. Düğüm listesini alana kadar ikincisi hiçbir şeyi engellemez. Bu adresler belgeler için ayrılmıştır ve internette hiçbir yere çıkmaz.
+- **Nerede yanıt verir:** VPN tünelinin içinde `192.0.2.53`, reklamların da engellenmesini isteyenler için `192.0.2.54`. Düğüm, engelleme listesini alana kadar ikinci adres hiçbir şeyi engellemez. Bu adresler belgeler için ayrılmıştır ve internette hiçbir yere çıkmaz.
 - **Onu kim alır:** yalnızca DNS ön ayarı bu adresi veren kişiler.
-- **Yedek sunucular:** HTTPS üzerinden Quad9 ve Cloudflare, sonra sunucunun kendi DNS'i. Bu sonuncuya şifresiz sorulur ve o, yanıtları sahteleyebilir.
+- **Yedek sunucular:** HTTPS üzerinden Quad9 ve Cloudflare, sonra sunucunun kendi DNS'i. Bu sonuncuya şifresiz sorulur ve sahte yanıt verebilir.
 - **Panelde düğüm için ayarlanan DNS sunucuları** özyinelemenin ve yedek sunucuların yerini alır (`Upstreams`): düğümün kendisinin yanıtlamadığı her sorgu onlara gider. Adreste 853 numaralı port (DNS over TLS) yoksa onlara şifresiz sorulur.
-- **Sonradan kapatılırsa:** çözümleyicinin adresi insanların aboneliklerinde zaten bulunabiliyorsa düğüm yanıt vermeyi sürdürür, ama hiçbir şeyi engellemez ve yalnızca iletir. Adlar o zaman panelde ayarlanan sunuculara, yoksa Quad9 ve Cloudflare'a gider: HTTPS üzerinden, o çalışmazsa şifresiz. Sunucunun kendi DNS'i en sonda gelir ve ona her zaman şifresiz sorulur.
+- **Sonradan kapatılırsa:** çözümleyicinin adresi insanların aboneliklerinde zaten yer alıyor olabilirse düğüm yanıt vermeyi sürdürür, ama hiçbir şeyi engellemez ve yalnızca iletir. Adlar o zaman panelde ayarlanan sunuculara, yoksa Quad9 ve Cloudflare'a gider: HTTPS üzerinden, o çalışmazsa şifresiz. Sunucunun kendi DNS'i en sonda gelir ve ona her zaman şifresiz sorulur.
 - **Önbellek:** sunucu belleğinin 1/32'si, 8 ile 64 MiB arası.
 - **Engelleme listesi:** panel, HaGeZi Multi NORMAL, AdGuard DNS filter ve sahibin kurallarından bir liste oluşturur ve düğümlere dağıtır.
 
