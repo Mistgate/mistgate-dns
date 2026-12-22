@@ -679,14 +679,15 @@ func negative(resp *dns.Msg, zone, name string, qtype uint16) *dns.Msg {
 	}
 }
 
+// soaRecords returns the SOA of the answer, one at most: it is held while a CNAME is followed, for seconds, and a hostile
+// server can send hundreds.
 func soaRecords(rrs []dns.RR, zone, name string) []dns.RR {
-	var out []dns.RR
 	for _, rr := range rrs {
 		if rr.Header().Rrtype == dns.TypeSOA && within(rr.Header().Name, zone) && within(name, rr.Header().Name) {
-			out = append(out, rr)
+			return []dns.RR{rr}
 		}
 	}
-	return out
+	return nil
 }
 
 // referral extracts a delegation below zone that covers qname. A referral to
