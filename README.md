@@ -55,8 +55,6 @@ That moves trust, it does not remove it. This is who still sees what:
 - the [circuit breaker](#when-something-breaks) has switched recursion off for a minute;
 - recursion is switched off with `NoRecursion`.
 
-The circuit breaker is shared by all clients. On a quiet node one client that asks for many broken names can trip it, and then everybody's queries go to the fallback servers for a minute.
-
 With `Upstreams` set there is no recursion at all: those servers get every query that is not answered locally.
 
 ## The path of a query
@@ -145,7 +143,7 @@ A client is whatever name the caller passes; in Mistgate it is a person, with Am
 
 ### When something breaks
 
-- **Circuit breaker:** when more than half of at least 20 lookups in 30 seconds have failed, recursion is skipped for a minute and the fallback servers answer. Without fallback servers it changes nothing.
+- **Circuit breaker:** when more than half of at least 20 lookups in 30 seconds have failed, the resolver looks up a random name under `com` itself. If that fails too, recursion is skipped for a minute and the fallback servers answer. So one client asking for broken names does not switch it off for everyone. Without fallback servers it changes nothing.
 - **Dead servers are asked last.** A server you set that failed a query is checked in the background with a question of the library's own, so no client can make it look dead. While it is dead, it is checked again after 30 seconds.
 - **Transports to a server you set:** DNS over HTTPS ([RFC 8484](https://www.rfc-editor.org/rfc/rfc8484)), DNS over TLS ([RFC 7858](https://www.rfc-editor.org/rfc/rfc7858)), or plain DNS: TCP first, UDP when TCP does not work.
 - **Self check:** `Check` looks up a random name under `com`, past the cache. It says whether anybody answered, how long it took and whether recursion had to give way to a fallback server.
