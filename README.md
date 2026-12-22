@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/brand/mistgate.svg" width="96" height="96" alt="Mistgate logo">
+<img src="docs/brand/mistgate-dns.svg" width="96" height="96" alt="mistgate-dns logo">
 
 <h1>mistgate-dns</h1>
 
