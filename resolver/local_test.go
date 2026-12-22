@@ -13,13 +13,6 @@ import (
 )
 
 func TestLocalNamesStayOnTheNode(t *testing.T) {
-	var dials atomic.Int32
-	dial := func(context.Context, string, string) (net.Conn, error) {
-		dials.Add(1)
-		return nil, errors.New("asked outside")
-	}
-	recursing := New(Options{Dial: dial})
-	forwarding := New(Options{Upstreams: []string{"192.0.2.1"}, Dial: dial})
 	for _, tc := range []struct {
 		name     string
 		zone     string // of the SOA; "" = an ordinary name
@@ -47,8 +40,13 @@ func TestLocalNamesStayOnTheNode(t *testing.T) {
 		{"local.example.", "", true},
 		{"home.example.com.", "", true},
 	} {
-		for mode, r := range map[string]*Resolver{"recursion": recursing, "forward": forwarding} {
-			dials.Store(0)
+		for mode, opts := range map[string]Options{"recursion": {}, "forward": {Upstreams: []string{"192.0.2.1"}}} {
+			var dials atomic.Int32
+			opts.Dial = func(context.Context, string, string) (net.Conn, error) {
+				dials.Add(1)
+				return nil, errors.New("asked outside")
+			}
+			r := New(opts)
 			q := new(dns.Msg)
 			q.SetQuestion(tc.name, dns.TypeA)
 			m := unpack(t, r.Exchange(context.Background(), pack(q), ""))
