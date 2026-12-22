@@ -964,6 +964,63 @@ func TestRecursion0x20CaseEcho(t *testing.T) {
 	}
 }
 
+// The random case of our own queries stays between us and the servers, and the case one client asked with does not reach
+// another: the owner of the first record is written as the client wrote it, all other names as the zone has them.
+func TestAnswersHaveNoRandomCase(t *testing.T) {
+	const name, target = "alongnamesothatitscasechanges.case.test.", "anotherlongname.case.test."
+	for _, tc := range []struct {
+		how      string
+		compress bool // names point at the question, as with most servers, or repeat it
+		forward  bool
+	}{{"compressed", true, false}, {"repeated", false, false}, {"forwarded", true, true}} {
+		l := newLab(t)
+		var mixed atomic.Bool
+		addr := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+			asked := q.Question[0].Name
+			if asked != strings.ToLower(asked) {
+				mixed.Store(true)
+			}
+			m := answer(q, 60)
+			m.Authoritative, m.Compress = true, tc.compress
+			switch {
+			case strings.EqualFold(asked, name):
+				to := target
+				if tc.compress {
+					to = "anotherlongname" + asked[strings.Index(asked, "."):]
+				}
+				m.Answer = []dns.RR{&dns.CNAME{Hdr: dns.RR_Header{Name: asked, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 60}, Target: to}}
+				if tc.forward {
+					m.Answer = append(m.Answer, &dns.A{Hdr: dns.RR_Header{Name: to, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("192.0.2.1")})
+				}
+			case !strings.EqualFold(asked, target):
+				m.Answer, m.Ns = nil, []dns.RR{newZone(".").soa(60)}
+			}
+			w.WriteMsg(m)
+		}))
+		opts := l.options(addr)
+		if tc.forward {
+			opts.Upstreams = []string{addr}
+		}
+		r := New(opts)
+		for _, asked := range []string{"ALongNameSoThatItsCaseChanges.CASE.test.", name} { // the second comes from the cache
+			m := resolve(t, r, asked, dns.TypeA)
+			if len(m.Answer) != 2 {
+				t.Fatalf("%s: %v", tc.how, m)
+			}
+			c, ok := m.Answer[0].(*dns.CNAME)
+			if !ok || c.Hdr.Name != asked || c.Target != target || m.Answer[1].Header().Name != target {
+				t.Errorf("%s, asked for %s: %v", tc.how, asked, m)
+			}
+		}
+		if s := r.Stats(); s.Hits != 1 {
+			t.Errorf("%s: %d answers from the cache", tc.how, s.Hits)
+		}
+		if mixed.Load() == tc.forward {
+			t.Errorf("%s: the server saw a mixed case: %v", tc.how, mixed.Load())
+		}
+	}
+}
+
 // The circuit breaker: after 20 failed recursions a query goes straight to the
 // Fallback, and after the hold recursion is tried again.
 func TestRecursionBreaker(t *testing.T) {
