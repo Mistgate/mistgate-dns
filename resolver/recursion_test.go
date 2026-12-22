@@ -1002,7 +1002,7 @@ func TestRecursionBreaker(t *testing.T) {
 			t.Fatalf("query %d: %v", i, m)
 		}
 	}
-	for end := time.Now().Add(5 * time.Second); r.Stats().BreakerTrips == 0 && time.Now().Before(end); {
+	for end := time.Now().Add(5 * time.Second); (r.Stats().BreakerTrips == 0 || own.Load() == 0) && time.Now().Before(end); {
 		time.Sleep(time.Millisecond)
 	}
 	if trips, own := r.Stats().BreakerTrips, own.Load(); trips != 1 || own == 0 {
@@ -1028,8 +1028,6 @@ func TestRecursionBreaker(t *testing.T) {
 // from everyone, however many of them fail. One lookup of our own is enough to
 // see that recursion works.
 func TestBrokenZoneDoesNotTripTheBreaker(t *testing.T) {
-	setFastTimeouts(t)
-	recursionTimeout = 100 * time.Millisecond
 	old := breakerCheck
 	breakerCheck = time.Hour
 	t.Cleanup(func() { breakerCheck = old })
@@ -1043,7 +1041,11 @@ func TestBrokenZoneDoesNotTripTheBreaker(t *testing.T) {
 		com.ServeDNS(w, q)
 	}))
 	l.serveAt(testIP, newZone("test.").a("www.test.", "192.0.2.1", 60).delegate("broken.test.", 300, nsGlue{"ns.broken.test.", brokenIP}))
-	l.blackhole(brokenIP)
+	l.serveAt(brokenIP, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetRcode(q, dns.RcodeServerFailure)
+		w.WriteMsg(m)
+	}))
 	root := l.serve(newZone(".").delegate("com.", 300, nsGlue{"ns.com.", comIP}).delegate("test.", 300, nsGlue{"ns.test.", testIP}))
 	opts := l.options(root)
 	opts.Fallback = []string{server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
