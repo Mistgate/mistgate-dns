@@ -18,7 +18,7 @@ func TestLocalNamesStayOnTheNode(t *testing.T) {
 		zone     string // of the SOA; "" = an ordinary name
 		forwards bool   // the owner's servers are asked
 	}{
-		{"Printer.LOCAL.", "local.", false},
+		{"Printer.LOCAL.", "local.", true},
 		{"localhost.", "localhost.", false},
 		{"x.onion.", "onion.", false},
 		{"_dns.resolver.arpa.", "resolver.arpa.", false},

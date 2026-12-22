@@ -38,8 +38,11 @@ func (w *walker) lookup(zone string, servers []netip.AddrPort, name string, qtyp
 		if ns, _ := referral(resp, zone, name); len(ns) > 0 {
 			return resp, nil
 		}
-		if zone == "." && resp.Rcode == dns.RcodeNameError && len(soaRecords(resp.Ns, zone, name)) > 0 {
-			return resp, nil // no such TLD, so no name below it either (RFC 8020): the root need not see the rest
+		if zone == "." && resp.Rcode == dns.RcodeNameError {
+			// No such TLD, so no name below it either (RFC 8020), and the root need not see the rest.
+			if soa := soaRecords(resp.Ns, zone, name); len(soa) > 0 && soa[0].Header().Name == "." {
+				return resp, nil
+			}
 		}
 		if resp.Rcode == dns.RcodeSuccess && len(resp.Answer) == 0 {
 			continue // NOERROR/NODATA: the label exists, ask for one more

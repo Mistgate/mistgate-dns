@@ -11,9 +11,10 @@ import (
 // root and the servers of the reverse zones should not see that.
 var (
 	// neverPublic is answered here whoever the upstreams are: no DNS server has these.
-	neverPublic = zones("local localhost invalid onion")
-	// notPublic is answered here when the resolver recurses. The owner's own servers may well know such names.
-	notPublic = zones("lan home home.arpa internal localdomain" +
+	neverPublic = zones("localhost invalid onion")
+	// notPublic is answered here when the resolver recurses. The owner's own servers may well know such names: many a
+	// company network is called company.local.
+	notPublic = zones("local lan home home.arpa internal localdomain" +
 		// RFC 6303 and RFC 7793, the reverse zones of private and reserved addresses
 		" 10.in-addr.arpa 168.192.in-addr.arpa 127.in-addr.arpa 254.169.in-addr.arpa 0.in-addr.arpa 2.0.192.in-addr.arpa" +
 		" 100.51.198.in-addr.arpa 113.0.203.in-addr.arpa 255.255.255.255.in-addr.arpa d.f.ip6.arpa 8.e.f.ip6.arpa 9.e.f.ip6.arpa" +
