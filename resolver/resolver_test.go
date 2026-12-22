@@ -202,6 +202,44 @@ func TestCacheTTLAndBounds(t *testing.T) {
 		t.Fatal(total)
 	}
 }
+
+// Most answers are shorter than what it takes to keep them: a limit that counted messages only let the heap grow six times
+// past it.
+func TestCacheMemoryStaysNearItsLimit(t *testing.T) {
+	const limit = 8 << 20
+	heap := func() int64 {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return int64(m.HeapAlloc)
+	}
+	q := unpack(t, testQuery(t, 1))
+	before := heap()
+	r := New(Options{CacheBytes: limit})
+	for i := range 60000 {
+		q.Question[0].Name = fmt.Sprintf("n%d.test.", i)
+		r.put(cacheKey(q), answer(q, 100))
+	}
+	if grown := heap() - before; grown > limit*5/4 || grown < limit/2 {
+		t.Errorf("the heap grew by %d bytes for a cache of %d", grown, limit)
+	}
+	// Whatever way an entry leaves, it gives back what it took.
+	r.put(cacheKey(q), answer(q, 100)) // replaced
+	for i := range r.shards {
+		s := &r.shards[i]
+		var keys [][32]byte
+		for k, e := range s.items {
+			e.Value.(*entry).expires = time.Now().Add(-25 * time.Hour)
+			keys = append(keys, k)
+		}
+		for _, k := range keys {
+			r.get(k)
+		}
+		if s.size != 0 || s.lru.Len() != 0 {
+			t.Fatalf("shard %d: %d bytes and %d entries left", i, s.size, s.lru.Len())
+		}
+	}
+}
 func TestPanicAndRate(t *testing.T) {
 	r := New(Options{Upstreams: []string{"127.0.0.1:53"}, Dial: func(context.Context, string, string) (net.Conn, error) { panic("test") }})
 	q := testQuery(t, 1)
