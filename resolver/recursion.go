@@ -223,6 +223,11 @@ func (w *walker) resolve(name string, qtype, qclass uint16, depth int) (*dns.Msg
 	cur := dns.Fqdn(name)
 	cnames := 0
 	for hop := 0; hop <= maxCNAMEs+1; hop++ {
+		// The target of a CNAME or the name of a name server: the client's own question was looked at before.
+		if rcode, soa := w.r.localName(cur); soa != nil {
+			out.Rcode, out.Ns = rcode, soa
+			return out, nil
+		}
 		m, err := w.iterate(cur, qtype, qclass, depth)
 		if err != nil {
 			return nil, err

@@ -38,10 +38,10 @@ func numbered(from, to int, parent string) string {
 	return b.String()
 }
 
-// localAnswer is the answer for a name that must not leave the node: no such name, or, for resolver.arpa, no such record
-// (RFC 9462: this resolver has no encrypted address to offer). nil = an ordinary name.
-func (r *Resolver) localAnswer(q *dns.Msg) *dns.Msg {
-	name := strings.ToLower(q.Question[0].Name)
+// localName says how a name that must not leave the node is answered: no such name, or, for resolver.arpa, no such record
+// (RFC 9462: this resolver has no encrypted address to offer), with the SOA of its zone. nil = an ordinary name.
+func (r *Resolver) localName(name string) (rcode int, soa []dns.RR) {
+	name = strings.ToLower(name)
 	for off, end := 0, false; !end; off, end = dns.NextLabel(name, off) {
 		zone, rcode := name[off:], dns.RcodeNameError
 		switch {
@@ -51,10 +51,19 @@ func (r *Resolver) localAnswer(q *dns.Msg) *dns.Msg {
 		default:
 			continue
 		}
-		m := response(q, rcode)
-		m.Ns = []dns.RR{&dns.SOA{Hdr: dns.RR_Header{Name: zone, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 3600},
+		return rcode, []dns.RR{&dns.SOA{Hdr: dns.RR_Header{Name: zone, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 3600},
 			Ns: "localhost.", Mbox: "nobody.invalid.", Serial: 1, Refresh: 3600, Retry: 1200, Expire: 604800, Minttl: 3600}}
-		return m
 	}
-	return nil
+	return 0, nil
+}
+
+// localAnswer is the answer to a question for such a name, nil for an ordinary one.
+func (r *Resolver) localAnswer(q *dns.Msg) *dns.Msg {
+	rcode, soa := r.localName(q.Question[0].Name)
+	if soa == nil {
+		return nil
+	}
+	m := response(q, rcode)
+	m.Ns = soa
+	return m
 }
