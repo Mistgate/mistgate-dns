@@ -50,6 +50,8 @@ var (
 	// errCase is a response whose question does not echo the exact randomised
 	// case (0x20): the server is re-asked over TCP without 0x20.
 	errCase = errors.New("question case not echoed")
+	// errCut is a doubtful UDP answer that TCP could not confirm.
+	errCut = errors.New("doubtful answer not confirmed over TCP")
 )
 
 // rootHints are the 13 root server addresses, IPv4 then IPv6.
@@ -326,26 +328,21 @@ func (w *walker) servers(d *delegation) []netip.AddrPort {
 func (w *walker) ask(zone string, servers []netip.AddrPort, name string, qtype, qclass uint16) (*dns.Msg, error) {
 	var last error
 	var lastRcode *serverRcode
-	up := make([]netip.AddrPort, 0, len(servers))
+	// A server that refused or was lame for this zone goes last, not out: it may still answer other names, and it is the
+	// only way left when the others fail too. The same goes for one that timed out recently, or the zone stays dead.
+	var good, bad, down []netip.AddrPort
 	for _, s := range servers {
-		if !w.rc.isDown(s) {
-			up = append(up, s)
-		}
-	}
-	if len(up) == 0 {
-		up = servers // every server of the zone timed out recently: probe them anyway, or the zone stays dead
-	}
-	// A server that refused or was lame for this zone goes last, not out: it may still answer other names,
-	// and it is the only way left when the others fail too.
-	var good, bad []netip.AddrPort
-	for _, s := range up {
-		if w.rc.badZone.live(strings.ToLower(zone)+"|"+s.String(), time.Now()) {
+		switch {
+		case w.rc.isDown(s):
+			down = append(down, s)
+		case w.rc.badZone.live(strings.ToLower(zone)+"|"+s.String(), time.Now()):
 			bad = append(bad, s)
-		} else {
+		default:
 			good = append(good, s)
 		}
 	}
-	up = append(w.rc.order(good), w.rc.order(bad)...)
+	up := append(append(w.rc.order(good), w.rc.order(bad)...), w.rc.order(down)...)
+	cut := 0
 	for _, s := range up {
 		if w.left <= 0 {
 			return nil, errBudget
@@ -358,6 +355,15 @@ func (w *walker) ask(zone string, servers []netip.AddrPort, name string, qtype, 
 			}
 			if errors.Is(err, errBudget) {
 				return nil, err
+			}
+			if errors.Is(err, errCut) {
+				// The server did answer over UDP: it is not down, someone is on the path to it. The path to the zone's
+				// other servers is hardly better, so one more is tried and then the fallback.
+				last = err
+				if cut++; cut == 2 {
+					break
+				}
+				continue
 			}
 			w.rc.markDown(s)
 			w.rc.observe(s, 2*recursionTimeout) // a timeout costs twice the current timeout
@@ -434,9 +440,14 @@ func (w *walker) exchange(server netip.AddrPort, name string, qtype, qclass uint
 	if err != nil {
 		return nil, err
 	}
-	if m.Truncated || doubtful(m) {
-		// If TCP fails the UDP answer is not used at all: another server or the fallback is asked instead.
+	if m.Truncated {
 		return w.overTCP(server, name, qtype, qclass)
+	}
+	if doubtful(m) {
+		// If TCP fails the UDP answer is not used at all: another server or the fallback is asked instead.
+		if m, err = w.overTCP(server, name, qtype, qclass); err != nil {
+			return nil, fmt.Errorf("%w: %w", errCut, err)
+		}
 	}
 	return m, nil
 }
@@ -723,12 +734,12 @@ func referral(resp *dns.Msg, zone, qname string) ([]dns.RR, string) {
 }
 
 // lame reports a NOERROR response that is neither an answer, a negative
-// response with SOA, nor a usable referral.
+// response with SOA or from the zone's own server, nor a usable referral.
 func lame(m *dns.Msg, zone, qname string) bool {
 	if m.Rcode != dns.RcodeSuccess {
 		return false
 	}
-	if len(m.Answer) > 0 || hasSOA(m) {
+	if len(m.Answer) > 0 || hasSOA(m) || m.Authoritative {
 		return false
 	}
 	if ns, _ := referral(m, zone, qname); len(ns) > 0 {
