@@ -317,7 +317,7 @@ Aynı çalıştırmada başka 11 sorgu ilk seferde 20 ms ile 1,06 s arasında, �
 
 **Henüz yayımlanmadı.** Mistgate'in `main` dalındaki kod onu şöyle kullanıyor. Panelin sahibi onu her düğüm için ayrı ayrı açacak.
 
-- **Nerede yanıt verir:** VPN tünelinin içinde `192.0.2.53`, reklamların da engellenmesini isteyenler için `192.0.2.54`. Düğüm engelleme listesini alana kadar ikinci adres hiçbir şeyi engellemez. Bu adresler belgeler için ayrılmıştır ve internette hiçbir yere çıkmaz.
+- **Nerede yanıt verir:** VPN tünelinin içinde `192.0.2.53`, reklamların da engellenmesini isteyenler için `192.0.2.54`. Engelleme listesi düğüme ulaşana kadar ikinci adres hiçbir şeyi engellemez. Bu adresler belgeler için ayrılmıştır ve internette hiçbir yere çıkmaz.
 - **Onu kim alır:** yalnızca DNS ön ayarı bu adresi veren kişiler.
 - **Yedek sunucular:** HTTPS üzerinden Quad9 ve Cloudflare, sonra sunucunun kendi DNS'i. Bu sonuncuya şifresiz sorulur ve o, sahte yanıt verebilir.
 - **Panelde düğüm için ayarlanan DNS sunucuları** özyinelemenin ve yedek sunucuların yerini alır (`Upstreams`): düğümün kendisinin yanıtlamadığı her sorgu onlara gider. Adreste 853 numaralı port (DNS over TLS) yoksa onlara şifresiz sorulur.
