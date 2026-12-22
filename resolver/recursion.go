@@ -410,8 +410,8 @@ func asServerRcode(err error) bool {
 	return errors.As(err, &sr)
 }
 
-// exchange sends one query to a server, handling EDNS failure, truncation and
-// the suspicious-negative TCP re-ask.
+// exchange sends one query to a server, handling EDNS failure, and asks again over TCP when the UDP answer is truncated or
+// doubtful.
 func (w *walker) exchange(server netip.AddrPort, name string, qtype, qclass uint16) (*dns.Msg, error) {
 	m, err := w.query(server, "udp", name, qtype, qclass, true)
 	if errors.Is(err, errCase) {
@@ -421,45 +421,32 @@ func (w *walker) exchange(server netip.AddrPort, name string, qtype, qclass uint
 		// authentic and the server is remembered as not echoing the case.
 		// A failed TCP retry proves nothing, and a TCP answer that echoes its
 		// case shows the server is fine.
-		t, terr := w.query(server, "tcp", name, qtype, qclass, true)
-		switch {
-		case errors.Is(terr, errCase):
+		m, err = w.overTCP(server, name, qtype, qclass)
+		if errors.Is(err, errCase) {
 			w.rc.noCaseFor(server.Addr())
-			m, err = t, nil
-		case terr == nil:
-			m, err = t, nil
-		default:
-			return nil, terr
+			err = nil
 		}
+		return m, err
+	}
+	if err == nil && m.Rcode == dns.RcodeFormatError {
+		m, err = w.query(server, "udp", name, qtype, qclass, false)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if m.Rcode == dns.RcodeFormatError {
-		m, err = w.query(server, "udp", name, qtype, qclass, false)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if m.Truncated {
-		t, err := w.query(server, "tcp", name, qtype, qclass, true)
-		if err != nil {
-			return nil, err
-		}
-		if t.Rcode == dns.RcodeFormatError {
-			t, err = w.query(server, "tcp", name, qtype, qclass, false)
-			if err != nil {
-				return nil, err
-			}
-		}
-		m = t
-	}
-	if suspiciousNegative(m) {
-		if t, err := w.query(server, "tcp", name, qtype, qclass, true); err == nil {
-			m = t
-		}
+	if m.Truncated || doubtful(m) {
+		// If TCP fails the UDP answer is not used at all: another server or the fallback is asked instead.
+		return w.overTCP(server, name, qtype, qclass)
 	}
 	return m, nil
+}
+
+func (w *walker) overTCP(server netip.AddrPort, name string, qtype, qclass uint16) (*dns.Msg, error) {
+	m, err := w.query(server, "tcp", name, qtype, qclass, true)
+	if err == nil && m.Rcode == dns.RcodeFormatError {
+		return w.query(server, "tcp", name, qtype, qclass, false)
+	}
+	return m, err
 }
 
 // query sends one DNS message over a fresh connected socket with a fresh ID.
@@ -756,6 +743,19 @@ func suspiciousNegative(m *dns.Msg) bool {
 		return !hasSOA(m)
 	}
 	return m.Rcode == dns.RcodeSuccess && len(m.Answer) == 0 && !hasSOA(m) && !hasNS(m.Ns)
+}
+
+// doubtful reports whether an answer over UDP looks like the work of someone on the path rather than of the zone's server: a
+// negative one without SOA, or any without the AA bit, which a resolver that intercepts port 53 does not set. A
+// referral has neither and is no answer yet.
+func doubtful(m *dns.Msg) bool {
+	if m.Rcode != dns.RcodeSuccess && m.Rcode != dns.RcodeNameError {
+		return false
+	}
+	if m.Rcode == dns.RcodeSuccess && len(m.Answer) == 0 && hasNS(m.Ns) && !hasSOA(m) {
+		return false
+	}
+	return !m.Authoritative || suspiciousNegative(m)
 }
 
 func hasNS(rrs []dns.RR) bool {

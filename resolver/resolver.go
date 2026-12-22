@@ -487,6 +487,10 @@ func setTTL(m *dns.Msg, ttl uint32) {
 		}
 	}
 }
+
+// maxNegativeTTL is how long "no such name" is believed: many zones allow a day, and a name may be created meanwhile.
+const maxNegativeTTL = 900
+
 func (r *Resolver) put(k [32]byte, m *dns.Msg) {
 	if m.Truncated || (m.Rcode != dns.RcodeSuccess && m.Rcode != dns.RcodeNameError && m.Rcode != dns.RcodeServerFailure) {
 		return
@@ -522,8 +526,11 @@ func (r *Resolver) put(k [32]byte, m *dns.Msg) {
 			}
 		}
 	}
-	if m.Rcode != dns.RcodeServerFailure && (m.Rcode == dns.RcodeNameError || !hasAnswer) && !hasSOA(m) {
-		return
+	if m.Rcode != dns.RcodeServerFailure && (m.Rcode == dns.RcodeNameError || !hasAnswer) {
+		if !hasSOA(m) {
+			return
+		}
+		ttl = min(ttl, maxNegativeTTL)
 	}
 	if m.Rcode == dns.RcodeServerFailure {
 		ttl, found = 5, true
@@ -695,14 +702,23 @@ func (r *Resolver) recursive(ctx context.Context, q *dns.Msg) (*dns.Msg, error) 
 	return r.fallback(ctx, q)
 }
 
-// fallback sends the query to the configured forwarders in order.
+// fallback sends the query to the configured forwarders in order. A negative answer without SOA is what a provider's
+// resolver says about a blocked name, so it counts only when no other forwarder knows better.
 func (r *Resolver) fallback(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 	r.stats.fallbacks.Add(1)
+	var negative *dns.Msg
 	for _, up := range r.opts.Fallback {
 		f, ferr := r.forward(ctx, up, q)
-		if ferr == nil && f.Rcode != dns.RcodeServerFailure && f.Rcode != dns.RcodeRefused {
+		if ferr != nil || f.Rcode == dns.RcodeServerFailure || f.Rcode == dns.RcodeRefused {
+			continue
+		}
+		if !suspiciousNegative(f) {
 			return f, nil
 		}
+		negative = f
+	}
+	if negative != nil {
+		return negative, nil
 	}
 	return nil, errors.New("fallback unavailable")
 }
