@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/brand/mistgate.svg" width="96" height="96" alt="Mistgate logo">
+<img src="docs/brand/mistgate-dns.svg" width="96" height="96" alt="mistgate-dns logo">
 
 <h1>mistgate-dns</h1>
 
@@ -15,7 +15,7 @@
 
 <p><a href="#what-it-is"><b>What it is</b></a> · <a href="#the-path-of-a-query"><b>Path of a query</b></a> · <a href="#what-it-does"><b>Features</b></a> · <a href="#quick-start"><b>Quick start</b></a> · <a href="#what-it-does-not-do"><b>What is missing</b></a> · <a href="#tests"><b>Tests</b></a> · <a href="#in-mistgate"><b>In Mistgate</b></a></p>
 
-<p><b>English</b> · <a href="README.ru.md">Русский</a></p>
+<p><b>English</b> · <a href="README.ru.md">Русский</a> · <a href="README.zh.md">简体中文</a> · <a href="README.fa.md">فارسی</a> · <a href="README.tr.md">Türkçe</a></p>
 
 </div>
 
@@ -211,7 +211,7 @@ One `Resolver` serves any number of goroutines. It needs no closing.
 Good to know:
 
 - **No errors from the three `Exchange` calls.** A failed lookup is an answer with SERVFAIL, so check `Rcode`.
-- **Other names in an answer keep the case their zone uses,** for example the target of a CNAME. Compare DNS names without regard to case.
+- **Names in an answer other than the one you asked for keep the case their zone uses,** for example the target of a CNAME. Compare DNS names without regard to case.
 - **Cancelling `ctx` does not stop a lookup that has started:** others may be waiting for it. The call that started it can take up to 5 seconds, whatever its deadline. Calls that only wait return at once.
 
 ### Options
