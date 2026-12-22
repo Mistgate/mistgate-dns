@@ -844,7 +844,9 @@ func (r *Resolver) recursive(ctx context.Context, q *dns.Msg) (*dns.Msg, error) 
 	r.stats.recursions.Add(1)
 	m, err := r.recurseSoft(ctx, q)
 	ok := err == nil && m != nil && m.Rcode != dns.RcodeServerFailure && m.Rcode != dns.RcodeRefused
-	r.rec.breaker.record(time.Now(), !ok)
+	if len(r.opts.Fallback) > 0 && r.rec.breaker.record(time.Now(), !ok) {
+		go r.checkRecursion()
+	}
 	if ok {
 		return m, nil
 	}
@@ -856,6 +858,24 @@ func (r *Resolver) recursive(ctx context.Context, q *dns.Msg) (*dns.Msg, error) 
 	}
 	r.stats.fallbacks.Add(1)
 	return r.fallback(ctx, q)
+}
+
+// checkRecursion looks up a name of our own, and trips the breaker when that fails too. It tries twice, so that a few lost
+// packets are not enough: the second time the servers that kept silent are asked last.
+func (r *Resolver) checkRecursion() {
+	works := false
+	defer func() {
+		if recover() != nil {
+			r.stats.panics.Add(1)
+		}
+		r.rec.breaker.checked(time.Now(), works)
+	}()
+	for range 2 {
+		if m, err := r.recurseSoft(context.Background(), randomQuestion()); usable(m, err) {
+			works = true
+			return
+		}
+	}
 }
 
 func (r *Resolver) skipRecursion() bool {

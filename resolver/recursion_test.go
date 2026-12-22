@@ -964,8 +964,9 @@ func TestRecursion0x20CaseEcho(t *testing.T) {
 	}
 }
 
-// The circuit breaker: after 20 failed recursions a query goes straight to the
-// Fallback, and after the hold recursion is tried again.
+// The circuit breaker: after 20 failed recursions and a failed lookup of its own
+// a query goes straight to the Fallback, and after the hold recursion is tried
+// again.
 func TestRecursionBreaker(t *testing.T) {
 	setFastTimeouts(t)
 	recursionTimeout = 30 * time.Millisecond
@@ -975,7 +976,13 @@ func TestRecursionBreaker(t *testing.T) {
 
 	l := newLab(t)
 	rootIP, fbIP := l.reserve(), l.reserve()
-	rootAddr, deadCount := l.blackhole(rootIP)
+	var deadCount, own atomic.Int32
+	rootAddr := l.serveAt(rootIP, dns.HandlerFunc(func(_ dns.ResponseWriter, q *dns.Msg) { // never answers
+		deadCount.Add(1)
+		if strings.EqualFold(q.Question[0].Name, "com.") {
+			own.Add(1)
+		}
+	}))
 	fbAddr := l.serveAt(fbIP, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(q)
@@ -995,8 +1002,11 @@ func TestRecursionBreaker(t *testing.T) {
 			t.Fatalf("query %d: %v", i, m)
 		}
 	}
-	if trips := r.Stats().BreakerTrips; trips != 1 {
-		t.Fatalf("BreakerTrips = %d after %d failed recursions, want 1", trips, breakerMin)
+	for end := time.Now().Add(5 * time.Second); (r.Stats().BreakerTrips == 0 || own.Load() == 0) && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
+	if trips, own := r.Stats().BreakerTrips, own.Load(); trips != 1 || own == 0 {
+		t.Fatalf("BreakerTrips = %d after %d failed recursions, want 1; the root was asked for com %d times", trips, breakerMin, own)
 	}
 	before := deadCount.Load()
 	if m := resolve(t, r, "after.example.", dns.TypeA); !hasA(m, "after.example.", "192.0.2.99") {
@@ -1011,6 +1021,62 @@ func TestRecursionBreaker(t *testing.T) {
 	}
 	if got := deadCount.Load(); got <= before {
 		t.Fatalf("recursion not tried again after the hold: dead server queries %d", got)
+	}
+}
+
+// One client that asks for the names of a broken zone does not take recursion
+// from everyone, however many of them fail. One lookup of our own is enough to
+// see that recursion works.
+func TestBrokenZoneDoesNotTripTheBreaker(t *testing.T) {
+	old := breakerCheck
+	breakerCheck = time.Hour
+	t.Cleanup(func() { breakerCheck = old })
+
+	l := newLab(t)
+	comIP, testIP, brokenIP := l.reserve(), l.reserve(), l.reserve()
+	var own atomic.Int32
+	com := newZone("com.")
+	l.serveAt(comIP, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		own.Add(1)
+		com.ServeDNS(w, q)
+	}))
+	l.serveAt(testIP, newZone("test.").a("www.test.", "192.0.2.1", 60).delegate("broken.test.", 300, nsGlue{"ns.broken.test.", brokenIP}))
+	l.serveAt(brokenIP, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetRcode(q, dns.RcodeServerFailure)
+		w.WriteMsg(m)
+	}))
+	root := l.serve(newZone(".").delegate("com.", 300, nsGlue{"ns.com.", comIP}).delegate("test.", 300, nsGlue{"ns.test.", testIP}))
+	opts := l.options(root)
+	opts.Fallback = []string{server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := answer(q, 60)
+		m.Answer[0].(*dns.A).A = net.ParseIP("192.0.2.99")
+		w.WriteMsg(m)
+	}))}
+	r := New(opts)
+	for i := range breakerMin + 5 {
+		name := fmt.Sprintf("b%d.broken.test.", i)
+		if m := resolve(t, r, name, dns.TypeA); !hasA(m, name, "192.0.2.99") {
+			t.Fatalf("query %d: %v", i, m)
+		}
+	}
+	checked := func() bool {
+		b := r.rec.breaker
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return !b.next.IsZero()
+	}
+	for end := time.Now().Add(5 * time.Second); !checked() && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
+	for i := range 5 { // the failures go on, but recursion was checked just now
+		resolve(t, r, fmt.Sprintf("c%d.broken.test.", i), dns.TypeA)
+	}
+	if m := resolve(t, r, "www.test.", dns.TypeA); !hasA(m, "www.test.", "192.0.2.1") {
+		t.Errorf("the answer is not from recursion: %v", m)
+	}
+	if trips, own := r.Stats().BreakerTrips, own.Load(); trips != 0 || own != 1 {
+		t.Errorf("the breaker tripped %d times after %d lookups of our own, want 0 and 1", trips, own)
 	}
 }
 
