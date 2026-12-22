@@ -33,8 +33,9 @@ func TestReadBlocklistRefuses(t *testing.T) {
 		"an empty line":     blocklistHeader + "\nads.example\n\n",
 		"a long label":      blocklistHeader + "\n" + strings.Repeat("a", 64) + ".example\n",
 		"a long name":       blocklistHeader + "\n" + strings.Repeat("a.", 124) + "example\n",
-		"an endless line":   blocklistHeader + "\n" + strings.Repeat("a", 1<<17),
+		"an endless line":   blocklistHeader + "\nads.example\n" + strings.Repeat("a", 1<<17),
 		"one name too many": blocklistHeader + "\n" + strings.Repeat("ads.example\n", maxBlocklist+1),
+		"allowed too many":  blocklistHeader + "\nads.example\n" + strings.Repeat("@ok.example\n", maxBlocklist),
 	} {
 		if l, err := ReadBlocklist(strings.NewReader(text)); err == nil || l != nil {
 			t.Errorf("%s: list %v, error %v", what, l != nil, err)
@@ -161,21 +162,46 @@ func TestBlockingAndCache(t *testing.T) {
 	if m := blocking(t, r, l, "www.shop.example.", dns.TypeA); !hasA(m, "track.ads.example.", "192.0.2.1") {
 		t.Errorf("an allowed name behind a blocked one: %v", m)
 	}
+	if n := r.Stats().Blocked; n != 4 {
+		t.Errorf("%d blocked, want 4", n)
+	}
+}
+
+func TestBlockingOverUDPTruncates(t *testing.T) {
+	addr := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(q)
+		for range 8 {
+			m.Answer = append(m.Answer, &dns.TXT{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60}, Txt: []string{strings.Repeat("x", 250)}})
+		}
+		w.WriteMsg(m)
+	}))
+	r := New(Options{Upstreams: []string{addr}})
+	l := listOf(t, "ads.example")
+	for _, tcp := range []bool{false, true} {
+		b := r.ExchangeBlocking(context.Background(), query("www.example.", dns.TypeTXT), "client", tcp, l)
+		if m := unpack(t, b); m.Truncated == tcp || tcp != (len(b) > 1232) {
+			t.Errorf("TCP %v: %d bytes, truncated %v", tcp, len(b), m.Truncated)
+		}
+	}
 }
 
 func TestBlockedCNAMEInRecursion(t *testing.T) {
 	l := newLab(t)
 	rootIP, siteIP, adsIP := l.reserve(), l.reserve(), l.reserve()
-	l.serveAt(siteIP, newZone("site.").cname("metrics.site.", "a.cdn.site.", 300).cname("a.cdn.site.", "track.ads.", 300).a("www.site.", "192.0.2.2", 300))
-	l.serveAt(adsIP, newZone("ads.").a("track.ads.", "192.0.2.3", 300))
+	l.serveAt(siteIP, newZone("site.").cname("metrics.site.", "a.cdn.site.", 300).cname("a.cdn.site.", "track.ads.", 300).cname("news.site.", "hop.ads.", 300).a("www.site.", "192.0.2.2", 300))
+	l.serveAt(adsIP, newZone("ads.").a("track.ads.", "192.0.2.3", 300).cname("hop.ads.", "www.site.", 300))
 	r := New(l.options(l.serveAt(rootIP, newZone(".").
 		delegate("site.", 300, nsGlue{"ns.site.", siteIP}).
 		delegate("ads.", 300, nsGlue{"ns.ads.", adsIP}))))
-	blocked := listOf(t, "track.ads")
+	blocked := listOf(t, "track.ads", "hop.ads")
 	for step := range 2 { // from the servers, then from the cache
 		if m := blocking(t, r, blocked, "metrics.site.", dns.TypeA); !isBlocked(m) {
 			t.Errorf("step %d, a chain to a blocked name: %v", step, m)
 		}
+	}
+	if m := blocking(t, r, blocked, "news.site.", dns.TypeA); !isBlocked(m) {
+		t.Errorf("a chain through a blocked name: %v", m)
 	}
 	if m := blocking(t, r, blocked, "metrics.site.", dns.TypeTXT); m.Rcode != dns.RcodeSuccess || len(m.Answer) != 0 || len(m.Ns) != 1 {
 		t.Errorf("TXT of such a name: %v", m)
@@ -185,6 +211,33 @@ func TestBlockedCNAMEInRecursion(t *testing.T) {
 	}
 	if m := resolve(t, r, "metrics.site.", dns.TypeA); !hasA(m, "track.ads.", "192.0.2.3") {
 		t.Errorf("without a list: %v", m)
+	}
+}
+
+// Every target is looked up in the list for every client, with all names above it. Hundreds of them for one name would keep a
+// core busy from the cache.
+func TestOneCNAMEOfAName(t *testing.T) {
+	l := newLab(t)
+	rootIP, evilIP := l.reserve(), l.reserve()
+	l.serveAt(evilIP, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetRcode(q, dns.RcodeNameError)
+		m.Authoritative, m.Compress = true, true
+		if w.LocalAddr().Network() == "udp" {
+			m.Rcode, m.Truncated = dns.RcodeSuccess, true
+			w.WriteMsg(m)
+			return
+		}
+		m.Ns = []dns.RR{newZone("evil.").soa(60)}
+		for i := range 300 {
+			m.Answer = append(m.Answer, &dns.CNAME{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 60}, Target: fmt.Sprintf("t%d.evil.", i)})
+		}
+		w.WriteMsg(m)
+	}))
+	r := New(l.options(l.serveAt(rootIP, newZone(".").delegate("evil.", 300, nsGlue{"ns.evil.", evilIP}))))
+	m := unpack(t, r.ExchangeTCP(context.Background(), query("x.evil.", dns.TypeA), "client"))
+	if m.Rcode != dns.RcodeNameError || len(m.Answer) != 1 {
+		t.Errorf("rcode %d with %d CNAMEs, want one", m.Rcode, len(m.Answer))
 	}
 }
 

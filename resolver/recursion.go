@@ -817,8 +817,8 @@ func authoritative(answer []dns.RR, name, zone string, qtype uint16) []dns.RR {
 		}
 		switch v := rr.(type) {
 		case *dns.CNAME:
-			if owner == want {
-				cname = append(cname, v)
+			if owner == want && cname == nil { // a name has one (RFC 1034); a hostile server sends hundreds
+				cname = []dns.RR{v}
 			}
 		case *dns.DNAME:
 			if owner == want {
