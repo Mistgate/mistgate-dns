@@ -69,7 +69,7 @@ type Resolver struct {
 	opts      Options
 	shards    [16]shard
 	buckets   map[[32]byte]bucket
-	busy      map[[32]byte]int // queries of each client that wait for an upstream, under bucketMu
+	busy      map[[32]byte]*share // what each client uses of slots, under bucketMu
 	bucketMu  sync.Mutex
 	lastSweep time.Time
 	flights   map[[32]byte]*flight
@@ -90,7 +90,7 @@ func New(opts Options) *Resolver {
 	if opts.Dial == nil {
 		opts.Dial = (&net.Dialer{}).DialContext
 	}
-	r := &Resolver{opts: opts, buckets: make(map[[32]byte]bucket), busy: make(map[[32]byte]int), flights: make(map[[32]byte]*flight), slots: make(chan struct{}, 512), dead: make(map[string]time.Time)}
+	r := &Resolver{opts: opts, buckets: make(map[[32]byte]bucket), busy: make(map[[32]byte]*share), flights: make(map[[32]byte]*flight), slots: make(chan struct{}, 512), dead: make(map[string]time.Time)}
 	r.rec = newRecursor(&r.opts)
 	if opts.CacheBytes < 0 {
 		opts.CacheBytes = 0
@@ -99,6 +99,8 @@ func New(opts Options) *Resolver {
 	for _, up := range append(append([]string(nil), opts.Upstreams...), opts.Fallback...) {
 		if u, err := url.Parse(up); err == nil && u.Scheme == "https" {
 			r.dohs[u.String()] = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: &http.Transport{Proxy: nil, DialContext: opts.Dial, ForceAttemptHTTP2: true, MaxIdleConnsPerHost: 4, IdleConnTimeout: 90 * time.Second,
+				// A connection that went silent is noticed by a ping; without one it is used for minutes more.
+				HTTP2:           &http.HTTP2Config{SendPingTimeout: 10 * time.Second, PingTimeout: 3 * time.Second},
 				TLSClientConfig: &tls.Config{ServerName: u.Hostname(), RootCAs: opts.RootCAs, MinVersion: tls.VersionTLS12}}}
 		}
 	}
@@ -161,19 +163,48 @@ const maxBuckets = 16384
 // a client asking for dead names would hold them all.
 const maxClientBusy = 64
 
-// enter counts a query of client that is about to wait for an upstream; leave takes it back.
-func (r *Resolver) enter(client string) bool {
+// clientWait is how long a query over that number waits for one of the client's others to finish. A page with a hundred new
+// names needs it: a refused name is not asked again.
+var clientWait = time.Second
+
+// share is the part of the slots one client may use.
+type share struct {
+	slots chan struct{}
+	users int // queries that hold a slot or wait for one, under bucketMu; the last one removes the share
+}
+
+// enter takes one of the client's slots for a query that is about to wait for an upstream, waiting for one up to wait;
+// leave gives it back.
+func (r *Resolver) enter(ctx context.Context, client string, wait time.Duration) bool {
 	if client == "" {
 		return true
 	}
 	key := sha256.Sum256([]byte(client))
 	r.bucketMu.Lock()
-	defer r.bucketMu.Unlock()
-	if r.busy[key] >= maxClientBusy {
-		return false
+	s := r.busy[key]
+	if s == nil {
+		s = &share{slots: make(chan struct{}, maxClientBusy)}
+		r.busy[key] = s
 	}
-	r.busy[key]++
-	return true
+	s.users++
+	r.bucketMu.Unlock()
+	select {
+	case s.slots <- struct{}{}:
+		return true
+	default:
+	}
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		select {
+		case s.slots <- struct{}{}:
+			return true
+		case <-t.C:
+		case <-ctx.Done():
+		}
+	}
+	r.dropShare(key, s)
+	return false
 }
 
 func (r *Resolver) leave(client string) {
@@ -182,8 +213,16 @@ func (r *Resolver) leave(client string) {
 	}
 	key := sha256.Sum256([]byte(client))
 	r.bucketMu.Lock()
+	s := r.busy[key]
+	r.bucketMu.Unlock()
+	<-s.slots
+	r.dropShare(key, s)
+}
+
+func (r *Resolver) dropShare(key [32]byte, s *share) {
+	r.bucketMu.Lock()
 	defer r.bucketMu.Unlock()
-	if r.busy[key]--; r.busy[key] <= 0 {
+	if s.users--; s.users == 0 {
 		delete(r.busy, key)
 	}
 }
@@ -356,7 +395,7 @@ func (r *Resolver) exchange(ctx context.Context, wire []byte, client string, tcp
 		if state == 1 {
 			r.stats.hits.Add(1)
 			ans = cached
-			if r.prefetchDue(key) && r.enter(client) {
+			if r.prefetchDue(key) && r.enter(ctx, client, 0) {
 				fresh := q.Copy()
 				go func() {
 					defer r.leave(client)
@@ -582,7 +621,11 @@ func (r *Resolver) put(k [32]byte, m *dns.Msg) {
 // resolveWait waits for resolve; with a stale answer at hand it gives up after staleAfter and lets resolve finish
 // in the background, so the next client gets the fresh answer.
 func (r *Resolver) resolveWait(ctx context.Context, k [32]byte, q *dns.Msg, haveStale bool, client string) ([]byte, error) {
-	if !r.enter(client) {
+	wait := clientWait
+	if haveStale {
+		wait = 0 // the stale answer is better now
+	}
+	if !r.enter(ctx, client, wait) {
 		return nil, errClientBusy
 	}
 	if !haveStale {
@@ -744,8 +787,9 @@ func (r *Resolver) check(key string) {
 
 // forwardAll sends the query to the configured upstreams in order.
 func (r *Resolver) forwardAll(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
-	for _, up := range r.forwarders(r.opts.Upstreams) {
-		m, err := r.forward(ctx, up, q)
+	list := r.forwarders(r.opts.Upstreams)
+	for i, up := range list {
+		m, err := r.forwardWithin(ctx, len(list)-i, up, q)
 		if usable(m, err) {
 			return m, nil
 		}
@@ -783,8 +827,9 @@ func (r *Resolver) recursive(ctx context.Context, q *dns.Msg) (*dns.Msg, error) 
 func (r *Resolver) fallback(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 	r.stats.fallbacks.Add(1)
 	var negative *dns.Msg
-	for _, up := range r.forwarders(r.opts.Fallback) {
-		f, ferr := r.forward(ctx, up, q)
+	list := r.forwarders(r.opts.Fallback)
+	for i, up := range list {
+		f, ferr := r.forwardWithin(ctx, len(list)-i, up, q)
 		if !usable(f, ferr) {
 			r.check(up)
 			continue
@@ -833,6 +878,17 @@ func (r *Resolver) recurseSoft(ctx context.Context, q *dns.Msg) (*dns.Msg, error
 		return nil, ctx.Err()
 	}
 }
+
+// forwardWithin gives a forwarder its part of the time that is left, so that silent ones do not use up the time of the
+// last. left counts this one and those after it.
+func (r *Resolver) forwardWithin(ctx context.Context, left int, up string, q *dns.Msg) (*dns.Msg, error) {
+	if d, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Until(d)/time.Duration(left))
+		defer cancel()
+	}
+	return r.forward(ctx, up, q)
+}
 func (r *Resolver) forward(ctx context.Context, up string, q *dns.Msg) (*dns.Msg, error) {
 	if strings.HasPrefix(up, "https://") {
 		u, err := url.Parse(up)
@@ -858,7 +914,11 @@ func (r *Resolver) forward(ctx context.Context, up string, q *dns.Msg) (*dns.Msg
 	}
 	noTCP := r.isDead(tcpOnly + addr)
 	if !noTCP {
-		if m, err := r.attempt(ctx, "tcp", addr, host, q, 1500*time.Millisecond); err == nil {
+		wait := 1500 * time.Millisecond
+		if d, ok := ctx.Deadline(); ok {
+			wait = min(wait, time.Until(d)/2) // UDP needs its half where TCP is cut
+		}
+		if m, err := r.attempt(ctx, "tcp", addr, host, q, wait); err == nil {
 			return m, nil
 		}
 	}
