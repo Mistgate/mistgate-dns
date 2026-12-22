@@ -33,6 +33,8 @@ type Options struct {
 	Dial       func(context.Context, string, string) (net.Conn, error)
 	RootCAs    *x509.CertPool
 
+	NoRecursion bool // never ask the root: without Upstreams every query goes to Fallback
+
 	labPort func(netip.Addr) uint16 // test-only: port for a loopback lab address
 }
 
@@ -721,7 +723,7 @@ func (r *Resolver) resolve(ctx context.Context, k [32]byte, q *dns.Msg, prefetch
 		return nil, f.err
 	}
 	// The leader works for every waiter, so one client going away must not cancel it.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queryTimeout)
 	defer cancel()
 	var m *dns.Msg
 	if len(r.opts.Upstreams) > 0 {
@@ -741,6 +743,9 @@ func (r *Resolver) resolve(ctx context.Context, k [32]byte, q *dns.Msg, prefetch
 	f.wire = pack(m)
 	return f.wire, nil
 }
+
+// queryTimeout is how long a query may look for its answer. Forwarders share what is left of it.
+const queryTimeout = 5 * time.Second
 
 // usable says whether a forwarder's answer is about the name rather than about the forwarder.
 func usable(m *dns.Msg, err error) bool {
@@ -793,9 +798,7 @@ func (r *Resolver) check(key string) {
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		// A random name: a resolver that lost its network still answers what it has in its cache.
-		q := new(dns.Msg)
-		q.SetQuestion(fmt.Sprintf("%04x%04x%04x.com.", randomID(), randomID(), randomID()), dns.TypeNS)
+		q := randomQuestion()
 		var m *dns.Msg
 		var err error
 		if addr, ok := strings.CutPrefix(key, tcpOnly); ok {
@@ -831,7 +834,8 @@ func (r *Resolver) forwardAll(ctx context.Context, q *dns.Msg) (*dns.Msg, error)
 // fallback forwarders. While the circuit breaker is open it skips recursion
 // entirely and goes straight to the fallback.
 func (r *Resolver) recursive(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
-	if len(r.opts.Fallback) > 0 && !r.rec.breaker.open(time.Now()) {
+	if r.skipRecursion() {
+		r.stats.fallbacks.Add(1)
 		return r.fallback(ctx, q)
 	}
 	r.stats.recursions.Add(1)
@@ -847,13 +851,63 @@ func (r *Resolver) recursive(ctx context.Context, q *dns.Msg) (*dns.Msg, error) 
 		}
 		return nil, err
 	}
+	r.stats.fallbacks.Add(1)
 	return r.fallback(ctx, q)
+}
+
+func (r *Resolver) skipRecursion() bool {
+	return r.opts.NoRecursion || len(r.opts.Fallback) > 0 && !r.rec.breaker.open(time.Now())
+}
+
+// Check is what Resolver.Check found.
+type Check struct {
+	Fallback bool // recursion does not answer or is skipped after many failures: the fallback forwarders were asked
+	Took     time.Duration
+}
+
+// Check asks for a random name under com, as a client would get it but past the cache, and says how that went. An error
+// means that nobody answered. Of the counters only UpstreamErrors may change.
+func (r *Resolver) Check(ctx context.Context) (c Check, err error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout) // no longer than a client gets
+	defer cancel()
+	start := time.Now()
+	defer func() {
+		if recover() != nil {
+			r.stats.panics.Add(1)
+			err = errors.New("resolver panic")
+		}
+		c.Took = time.Since(start)
+	}()
+	q := randomQuestion()
+	var m *dns.Msg
+	switch {
+	case len(r.opts.Upstreams) > 0:
+		m, err = r.forwardAll(ctx, q)
+	case r.skipRecursion():
+		c.Fallback = !r.opts.NoRecursion
+		m, err = r.fallback(ctx, q)
+	default:
+		if m, err = r.recurseSoft(ctx, q); !usable(m, err) && len(r.opts.Fallback) > 0 {
+			c.Fallback = true
+			m, err = r.fallback(ctx, q)
+		}
+	}
+	if err == nil && !usable(m, nil) {
+		err = errors.New("no usable answer")
+	}
+	return c, err
+}
+
+// randomQuestion asks for a name that nobody has in a cache: a resolver that lost its network still answers what it has.
+func randomQuestion() *dns.Msg {
+	q := new(dns.Msg)
+	q.SetQuestion(fmt.Sprintf("%04x%04x%04x.com.", randomID(), randomID(), randomID()), dns.TypeNS)
+	return q
 }
 
 // fallback sends the query to the configured forwarders in order. A negative answer without SOA is what a provider's
 // resolver says about a blocked name, so it counts only when no other forwarder knows better.
 func (r *Resolver) fallback(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
-	r.stats.fallbacks.Add(1)
 	var negative *dns.Msg
 	list := r.forwarders(r.opts.Fallback)
 	for i, up := range list {
