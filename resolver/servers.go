@@ -70,10 +70,7 @@ func (e *expiryMap) prune(now time.Time) {
 }
 
 // rttState is the smoothed round-trip time of one server.
-type rttState struct {
-	srtt time.Duration
-	at   time.Time
-}
+type rttState struct{ srtt time.Duration }
 
 // rttTable is a bounded map of server address to smoothed RTT.
 type rttTable struct {
@@ -88,22 +85,20 @@ func newRTTTable(max int) *rttTable {
 
 // srtt returns the smoothed RTT of a server. A server never seen before gets a
 // small random value, so a new server is tried instead of being pushed last.
-func (t *rttTable) srtt(key string, now time.Time) time.Duration {
+func (t *rttTable) srtt(key string) time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if s := t.m[key]; s != nil {
 		return s.srtt
 	}
-	if len(t.m) >= t.max {
-		t.prune(now)
-	}
-	s := &rttState{srtt: randomMillis(maxNewRTT), at: now}
+	t.makeRoom()
+	s := &rttState{srtt: randomMillis(maxNewRTT)}
 	t.m[key] = s
 	return s.srtt
 }
 
 // observe folds one measurement into the smoothed RTT: 7/8 old + 1/8 new.
-func (t *rttTable) observe(key string, d time.Duration, now time.Time) {
+func (t *rttTable) observe(key string, d time.Duration) {
 	if d < 0 {
 		d = 0
 	}
@@ -111,28 +106,22 @@ func (t *rttTable) observe(key string, d time.Duration, now time.Time) {
 	defer t.mu.Unlock()
 	s := t.m[key]
 	if s == nil {
-		if len(t.m) >= t.max {
-			t.prune(now)
-		}
+		t.makeRoom()
 		s = &rttState{srtt: randomMillis(maxNewRTT)}
 		t.m[key] = s
 	}
 	s.srtt = (srttDivisor-1)*s.srtt/srttDivisor + d/srttDivisor
-	s.at = now
 }
 
-// prune drops the entries that have not been measured for longest. The caller
-// holds the lock.
-func (t *rttTable) prune(now time.Time) {
-	oldest := ""
-	var oldestAt time.Time
-	for k, s := range t.m {
-		if oldest == "" || s.at.Before(oldestAt) {
-			oldest, oldestAt = k, s.at
-		}
+// makeRoom drops any one entry of a full table. A search for the oldest would walk the whole table under the lock for every
+// new server, and one answer can bring many. The caller holds the lock.
+func (t *rttTable) makeRoom() {
+	if len(t.m) < t.max {
+		return
 	}
-	if oldest != "" {
-		delete(t.m, oldest)
+	for k := range t.m {
+		delete(t.m, k)
+		return
 	}
 }
 
@@ -143,14 +132,13 @@ func (rc *recursor) order(servers []netip.AddrPort) []netip.AddrPort {
 	if len(servers) < 2 {
 		return servers
 	}
-	now := time.Now()
 	type measured struct {
 		addr netip.AddrPort
 		rtt  time.Duration
 	}
 	ms := make([]measured, len(servers))
 	for i, s := range servers {
-		ms[i] = measured{addr: s, rtt: rc.rtt.srtt(s.String(), now)}
+		ms[i] = measured{addr: s, rtt: rc.rtt.srtt(s.String())}
 	}
 	sort.SliceStable(ms, func(i, j int) bool { return ms[i].rtt < ms[j].rtt })
 	if explore() {
@@ -166,7 +154,7 @@ func (rc *recursor) order(servers []netip.AddrPort) []netip.AddrPort {
 // observe records how long a server took. A timeout is charged as twice the
 // current timeout, so a silent server sinks without being called dead forever.
 func (rc *recursor) observe(server netip.AddrPort, d time.Duration) {
-	rc.rtt.observe(server.String(), d, time.Now())
+	rc.rtt.observe(server.String(), d)
 }
 
 // caseOK reports whether the server may be asked with a randomised question

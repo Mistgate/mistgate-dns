@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -308,7 +309,7 @@ func setSRTT(r *Resolver, ip string, d time.Duration) {
 	a := netip.MustParseAddr(ip)
 	key := netip.AddrPortFrom(a, r.opts.labPort(a)).String()
 	r.rec.rtt.mu.Lock()
-	r.rec.rtt.m[key] = &rttState{srtt: d, at: time.Now()}
+	r.rec.rtt.m[key] = &rttState{srtt: d}
 	r.rec.rtt.mu.Unlock()
 }
 
@@ -1787,5 +1788,118 @@ func TestInnerZoneSOAKept(t *testing.T) {
 	}
 	if m := resolve(t, r, "here.b.example.", dns.TypeA); !hasA(m, "here.b.example.", "8.8.8.8") || len(m.Ns) != 1 {
 		t.Fatalf("positive answer lost the SOA: %v", m)
+	}
+}
+
+// evilReferral is a referral of evil. to n servers with a long name each and one address each.
+func evilReferral(n int, glue bool) *dns.Msg {
+	m := new(dns.Msg)
+	m.SetQuestion("x.evil.", dns.TypeA)
+	m.Response = true
+	long := strings.Repeat(strings.Repeat("\\001", 60)+".", 3)
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("n%d.%sevil.", i, long)
+		m.Ns = append(m.Ns, &dns.NS{Hdr: dns.RR_Header{Name: "evil.", Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 3600}, Ns: name})
+		if glue {
+			m.Extra = append(m.Extra, &dns.A{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 3600}, A: net.IPv4(9, 1, byte(i>>8), byte(i))})
+		}
+	}
+	return m
+}
+
+func TestDelegationKeepsFewServers(t *testing.T) {
+	r := New(Options{})
+	w := &walker{r: r, rc: r.rec, ctx: context.Background(), left: maxUpstreamQueries}
+	many := evilReferral(399, true)
+	servers, err := w.delegate(".", "evil.", many.Ns, many, 0)
+	if err != nil || len(servers) != maxDelegationServers || len(r.rec.delegations["evil."].addrs) != maxDelegationServers {
+		t.Fatalf("%d servers, %v", len(servers), err)
+	}
+	// A name after the first ones is not looked at, even when it alone has an address.
+	late := evilReferral(399, true)
+	late.Extra = late.Extra[maxDelegationServers:]
+	w.left = 0
+	if servers, err := w.delegate(".", "evil.", late.Ns, late, 0); err == nil {
+		t.Errorf("%d servers of names past the limit", len(servers))
+	}
+	// One server with many addresses.
+	one := evilReferral(399, true)
+	one.Ns = one.Ns[:1]
+	for _, rr := range one.Extra {
+		rr.Header().Name = one.Ns[0].(*dns.NS).Ns
+	}
+	servers, err = w.delegate(".", "evil.", one.Ns, one, 0)
+	if d := r.rec.delegations["evil."]; err != nil || len(servers) != maxDelegationServers || cap(d.addrs) > 2*maxDelegationServers {
+		t.Fatalf("%d servers, room for %d, %v", len(servers), cap(d.addrs), err)
+	}
+}
+
+// The delegation cache is bounded by its entries, so an entry has to be small whatever the referral was.
+func TestDelegationCacheMemory(t *testing.T) {
+	r := New(Options{})
+	w := &walker{r: r, rc: r.rec, ctx: context.Background(), left: maxUpstreamQueries}
+	var a, b runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&a)
+	const zones = 200
+	for i := 0; i < zones; i++ {
+		m := evilReferral(399, true)
+		if _, err := w.delegate(".", fmt.Sprintf("r%d.evil.", i), m.Ns, m, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&b)
+	if held := int64(b.HeapAlloc) - int64(a.HeapAlloc); held > zones*4096 {
+		t.Errorf("%d delegations hold %d bytes", zones, held)
+	}
+	runtime.KeepAlive(r)
+}
+
+// Names without glue are looked up one after another at the cost of someone else's servers.
+func TestFewGluelessNamesAreLookedUp(t *testing.T) {
+	l := newLab(t)
+	var calls atomic.Int32
+	z := newZone(".")
+	r := New(l.options(l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { calls.Add(1); z.ServeDNS(w, q) }))))
+	w := &walker{r: r, rc: r.rec, ctx: context.Background(), left: 1000}
+	m := evilReferral(13, false)
+	for i, rr := range m.Ns {
+		rr.(*dns.NS).Ns = fmt.Sprintf("n%d.", i)
+	}
+	if _, err := w.delegate(".", "evil.", m.Ns, m, 0); err == nil {
+		t.Fatal("names that do not exist gave servers")
+	}
+	if n := calls.Load(); n != maxGluelessNames {
+		t.Errorf("%d lookups for 13 names", n)
+	}
+}
+
+func TestRTTTableIsBounded(t *testing.T) {
+	tab := newRTTTable(8)
+	for i := 0; i < 100; i++ {
+		tab.srtt(fmt.Sprint("a", i))
+		tab.observe(fmt.Sprint("b", i), time.Millisecond)
+		if len(tab.m) > 8 {
+			t.Fatalf("%d entries", len(tab.m))
+		}
+		if tab.m[fmt.Sprint("b", i)] == nil {
+			t.Fatal("the server just measured was dropped")
+		}
+	}
+}
+
+// A full table makes a new server no dearer: the whole node waits on its lock.
+func BenchmarkOrderWithFullTable(b *testing.B) {
+	r := New(Options{})
+	for i := 0; i < stateMax; i++ {
+		r.rec.rtt.srtt(fmt.Sprint(i))
+	}
+	for i := 0; i < b.N; i++ {
+		s := make([]netip.AddrPort, maxDelegationServers)
+		for j := range s {
+			s[j] = netip.AddrPortFrom(netip.AddrFrom4([4]byte{byte(i >> 16), byte(i >> 8), byte(i), byte(j)}), 53)
+		}
+		r.rec.order(s)
 	}
 }

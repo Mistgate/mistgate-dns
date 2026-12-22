@@ -34,6 +34,10 @@ const (
 	maxNSDepth         = 3
 	maxReferrals       = 40
 	maxDelegations     = 2048
+	// A referral of one message can name hundreds of servers. The root and the large TLDs have 13; more names or addresses
+	// than that are not kept, and names without glue cost queries to look up, so only the first few are.
+	maxDelegationServers = 13
+	maxGluelessNames     = 5
 )
 
 var (
@@ -77,7 +81,6 @@ type recursor struct {
 
 type delegation struct {
 	zone    string
-	ns      []string
 	addrs   []netip.Addr
 	expires time.Time
 }
@@ -85,7 +88,6 @@ type delegation struct {
 func (d *delegation) clone() *delegation {
 	return &delegation{
 		zone:    d.zone,
-		ns:      append([]string(nil), d.ns...),
 		addrs:   append([]netip.Addr(nil), d.addrs...),
 		expires: d.expires,
 	}
@@ -545,12 +547,15 @@ func (r *Resolver) allowedNS(ip netip.Addr) bool {
 // the zone of the server that sent it (its bailiwick, as Unbound scrubs it); otherwise the NS names are resolved
 // through recursion.
 func (w *walker) delegate(zone, child string, ns []dns.RR, resp *dns.Msg, depth int) ([]netip.AddrPort, error) {
-	names := make([]string, 0, len(ns))
+	names := make([]string, 0, maxDelegationServers)
 	ttl := uint32(3600)
 	for _, rr := range ns {
 		n, ok := rr.(*dns.NS)
 		if !ok {
 			continue
+		}
+		if len(names) == maxDelegationServers {
+			break
 		}
 		names = append(names, n.Ns)
 		if n.Hdr.Ttl < ttl {
@@ -611,8 +616,9 @@ func (w *walker) delegate(zone, child string, ns []dns.RR, resp *dns.Msg, depth 
 		if depth+1 > maxNSDepth {
 			return nil, errDepth
 		}
+		looked := 0
 		for _, n := range names {
-			if len(addrs) >= 4 {
+			if len(addrs) >= 4 || looked == maxGluelessNames {
 				break
 			}
 			key := strings.ToLower(dns.Fqdn(n))
@@ -623,6 +629,7 @@ func (w *walker) delegate(zone, child string, ns []dns.RR, resp *dns.Msg, depth 
 				w.nsResolving = make(map[string]bool)
 			}
 			w.nsResolving[key] = true
+			looked++
 			for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA} {
 				if typ == dns.TypeAAAA && !w.r.opts.IPv6 {
 					continue
@@ -656,6 +663,9 @@ func (w *walker) delegate(zone, child string, ns []dns.RR, resp *dns.Msg, depth 
 	if len(addrs) == 0 {
 		return nil, errNoServers
 	}
+	if len(addrs) > maxDelegationServers {
+		addrs = addrs[:maxDelegationServers]
+	}
 	if ttl > 3600 {
 		ttl = 3600
 	}
@@ -663,7 +673,7 @@ func (w *walker) delegate(zone, child string, ns []dns.RR, resp *dns.Msg, depth 
 	if life < delegationFloor {
 		life = delegationFloor
 	}
-	w.rc.store(&delegation{zone: dns.Fqdn(child), ns: names, addrs: addrs, expires: delegationNow().Add(life)})
+	w.rc.store(&delegation{zone: dns.Fqdn(child), addrs: addrs, expires: delegationNow().Add(life)})
 	servers := make([]netip.AddrPort, 0, len(addrs))
 	for _, a := range addrs {
 		servers = append(servers, w.r.addrPort(a))
