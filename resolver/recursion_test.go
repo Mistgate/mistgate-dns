@@ -820,6 +820,7 @@ func TestRecursionFreshIDAndSocket(t *testing.T) {
 		mu.Unlock()
 		m := new(dns.Msg)
 		m.SetReply(q)
+		m.Authoritative = true
 		m.Answer = []dns.RR{&dns.A{
 			Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
 			A:   net.ParseIP("192.0.2.55"),
@@ -1468,6 +1469,7 @@ func TestRefusedServerAvoidedForZone(t *testing.T) {
 		good.Add(1)
 		m := new(dns.Msg)
 		m.SetReply(q)
+		m.Authoritative = true
 		m.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("8.8.8.8")}}
 		w.WriteMsg(m)
 	}))
@@ -1573,6 +1575,7 @@ func TestSiblingSOANotCached(t *testing.T) {
 		calls.Add(1)
 		m := new(dns.Msg)
 		m.SetRcode(q, dns.RcodeNameError)
+		m.Authoritative = true
 		m.Ns = []dns.RR{newZone("sibling.example.").soa(60)}
 		w.WriteMsg(m)
 	}))
@@ -1901,5 +1904,278 @@ func BenchmarkOrderWithFullTable(b *testing.B) {
 			s[j] = netip.AddrPortFrom(netip.AddrFrom4([4]byte{byte(i >> 16), byte(i >> 8), byte(i), byte(j)}), 53)
 		}
 		r.rec.order(s)
+	}
+}
+
+// onPath is a root server behind someone who answers UDP in its place: forge makes the UDP answer. Over TCP the server
+// itself answers with 192.0.2.7, or the connection is cut.
+func onPath(l *lab, cutTCP bool, forge func(q *dns.Msg) *dns.Msg) string {
+	return l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		if _, udp := w.RemoteAddr().(*net.UDPAddr); udp {
+			w.WriteMsg(forge(q))
+			return
+		}
+		if cutTCP {
+			w.Close()
+			return
+		}
+		m := new(dns.Msg)
+		m.SetReply(q)
+		m.Authoritative = true
+		m.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("192.0.2.7")}}
+		w.WriteMsg(m)
+	}))
+}
+
+func TestForgedUDPAnswers(t *testing.T) {
+	setFastTimeouts(t)
+	for name, forge := range map[string]func(q *dns.Msg) *dns.Msg{
+		"NXDOMAIN without SOA": func(q *dns.Msg) *dns.Msg {
+			m := new(dns.Msg)
+			m.SetRcode(q, dns.RcodeNameError)
+			m.Authoritative = true
+			return m
+		},
+		"an address without AA": func(q *dns.Msg) *dns.Msg { return answer(q, 60) }, // 192.0.2.1
+		"NODATA without AA": func(q *dns.Msg) *dns.Msg {
+			m := new(dns.Msg)
+			m.SetReply(q)
+			m.Ns = []dns.RR{newZone("blocked.").soa(60)}
+			return m
+		},
+	} {
+		l := newLab(t)
+		if m := resolve(t, New(l.options(onPath(l, false, forge))), "blocked.", dns.TypeA); !hasA(m, "blocked.", "192.0.2.7") {
+			t.Errorf("%s: %v", name, m)
+		}
+		// TCP is cut as well: the forged answer must not be the last word.
+		opts := l.options(onPath(l, true, forge))
+		opts.Fallback = []string{l.serve(newZone(".").a("blocked.", "192.0.2.8", 60))}
+		if m := resolve(t, New(opts), "blocked.", dns.TypeA); !hasA(m, "blocked.", "192.0.2.8") {
+			t.Errorf("%s, TCP cut: %v", name, m)
+		}
+		opts.Fallback = nil
+		if m := resolve(t, New(opts), "blocked.", dns.TypeA); m.Rcode != dns.RcodeServerFailure {
+			t.Errorf("%s, TCP cut and no fallback: %v", name, m)
+		}
+	}
+}
+
+func TestDoubtful(t *testing.T) {
+	soa, ns := newZone("x.").soa(60), &dns.NS{Hdr: dns.RR_Header{Name: "x.", Rrtype: dns.TypeNS, Class: dns.ClassINET}, Ns: "ns.x."}
+	a := &dns.A{Hdr: dns.RR_Header{Name: "x.", Rrtype: dns.TypeA, Class: dns.ClassINET}, A: net.ParseIP("192.0.2.1")}
+	for i, tc := range []struct {
+		aa     bool
+		rcode  int
+		answer []dns.RR
+		ns     []dns.RR
+		want   bool
+	}{
+		{true, dns.RcodeSuccess, []dns.RR{a}, nil, false},
+		{false, dns.RcodeSuccess, []dns.RR{a}, nil, true},
+		{false, dns.RcodeSuccess, []dns.RR{a}, []dns.RR{ns}, true},
+		{false, dns.RcodeSuccess, nil, []dns.RR{ns}, false}, // a referral
+		{false, dns.RcodeSuccess, nil, []dns.RR{ns, soa}, true},
+		{true, dns.RcodeSuccess, nil, []dns.RR{soa}, false},
+		{false, dns.RcodeSuccess, nil, []dns.RR{soa}, true},
+		{true, dns.RcodeSuccess, nil, nil, true},
+		{true, dns.RcodeNameError, nil, []dns.RR{soa}, false},
+		{false, dns.RcodeNameError, nil, []dns.RR{soa}, true},
+		{true, dns.RcodeNameError, nil, []dns.RR{ns}, true},
+		{false, dns.RcodeRefused, nil, nil, false}, // no answer about the name: another server is asked
+	} {
+		m := &dns.Msg{MsgHdr: dns.MsgHdr{Authoritative: tc.aa, Rcode: tc.rcode}, Answer: tc.answer, Ns: tc.ns}
+		if doubtful(m) != tc.want {
+			t.Errorf("case %d: want %v", i, tc.want)
+		}
+	}
+}
+
+// The provider's resolver is the first fallback and says a blocked name does not exist.
+func TestFallbackDoesNotStopAtNegativeWithoutSOA(t *testing.T) {
+	setFastTimeouts(t)
+	l := newLab(t)
+	blocking := newZone(".")
+	blocking.noSOA = true
+	opts := l.options(onPath(l, true, func(q *dns.Msg) *dns.Msg { return response(q, dns.RcodeNameError) }))
+	opts.Fallback = []string{l.serve(blocking), l.serve(newZone(".").a("blocked.", "192.0.2.8", 60))}
+	if m := resolve(t, New(opts), "blocked.", dns.TypeA); !hasA(m, "blocked.", "192.0.2.8") {
+		t.Errorf("the second fallback was not asked: %v", m)
+	}
+	opts.Fallback = opts.Fallback[:1]
+	if m := resolve(t, New(opts), "blocked.", dns.TypeA); m.Rcode != dns.RcodeNameError {
+		t.Errorf("nobody knows better: %v", m)
+	}
+}
+
+func TestNegativeAnswerIsNotKeptForADay(t *testing.T) {
+	r := New(Options{CacheBytes: 1 << 20})
+	left := func(m *dns.Msg) time.Duration {
+		k := cacheKey(m)
+		r.put(k, m)
+		s := &r.shards[int(k[0])%len(r.shards)]
+		s.Lock()
+		defer s.Unlock()
+		return time.Until(s.items[k].Value.(*entry).expires).Round(time.Second)
+	}
+	soa := newZone("example.").soa(86400)
+	soa.(*dns.SOA).Minttl = 86400
+	for i, rcode := range []int{dns.RcodeNameError, dns.RcodeSuccess} {
+		q := new(dns.Msg)
+		q.SetQuestion(fmt.Sprintf("n%d.example.", i), dns.TypeA)
+		m := new(dns.Msg)
+		m.SetRcode(q, rcode)
+		m.Ns = []dns.RR{soa}
+		if got := left(m); got != maxNegativeTTL*time.Second {
+			t.Errorf("%s kept for %v", dns.RcodeToString[rcode], got)
+		}
+	}
+	q := new(dns.Msg)
+	q.SetQuestion("a.example.", dns.TypeA)
+	if got := left(answer(q, 7200)); got != 2*time.Hour {
+		t.Errorf("an address kept for %v", got)
+	}
+}
+
+// A truncated answer may hold some of the records and the AA bit: it is still only a part.
+func TestTruncatedPartIsNotTheAnswer(t *testing.T) {
+	l := newLab(t)
+	root := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := answer(q, 60)
+		m.Authoritative = true
+		if _, udp := w.RemoteAddr().(*net.UDPAddr); udp {
+			m.Truncated = true
+		} else {
+			m.Answer = append(m.Answer, &dns.A{Hdr: *m.Answer[0].Header(), A: net.ParseIP("192.0.2.2")})
+		}
+		w.WriteMsg(m)
+	}))
+	if m := resolve(t, New(l.options(root)), "many.", dns.TypeA); countType(m, dns.TypeA) != 2 {
+		t.Errorf("only a part: %v", m)
+	}
+}
+
+// A server that rewrites the case of the question over TCP too is believed and left alone with 0x20.
+func TestServerThatNeverEchoesTheCase(t *testing.T) {
+	l := newLab(t)
+	var udp, tcp atomic.Int32
+	root := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		if _, ok := w.RemoteAddr().(*net.UDPAddr); ok {
+			udp.Add(1)
+		} else {
+			tcp.Add(1)
+		}
+		q.Question[0].Name = strings.ToLower(q.Question[0].Name)
+		m := answer(q, 60)
+		m.Authoritative = true
+		w.WriteMsg(m)
+	}))
+	r := New(l.options(root))
+	for i := 0; i < 3; i++ {
+		name := fmt.Sprintf("averylongnamesothatitscasechanges%d.", i)
+		if m := resolve(t, r, name, dns.TypeA); !hasA(m, name, "192.0.2.1") {
+			t.Fatalf("query %d: %v", i, m)
+		}
+	}
+	if udp.Load() != 3 || tcp.Load() != 1 {
+		t.Errorf("%d queries over UDP and %d over TCP, want 3 and 1", udp.Load(), tcp.Load())
+	}
+}
+
+// Every server of a zone marked down is still better than an answer nobody gives.
+func TestDownServerIsTheLastResort(t *testing.T) {
+	setFastTimeouts(t)
+	l := newLab(t)
+	rootIP, goodIP, badIP := l.reserve(), l.reserve(), l.reserve()
+	l.serveAt(goodIP, newZone("z.").a("www.z.", "192.0.2.4", 60))
+	l.serveAt(badIP, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(response(q, dns.RcodeRefused)) }))
+	root := newZone(".")
+	root.delegate("z.", 300, nsGlue{"a.z.", goodIP}, nsGlue{"b.z.", badIP})
+	r := New(l.options(l.serveAt(rootIP, root)))
+	a := netip.MustParseAddr(goodIP)
+	r.rec.markDown(netip.AddrPortFrom(a, l.ports[a]))
+	if m := resolve(t, r, "www.z.", dns.TypeA); !hasA(m, "www.z.", "192.0.2.4") {
+		t.Errorf("the server marked down was not asked: %v", m)
+	}
+}
+
+// An empty answer of the zone's own server without SOA, confirmed over TCP, means the name has no such record.
+func TestAuthoritativeNODATAWithoutSOA(t *testing.T) {
+	l := newLab(t)
+	root := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(q)
+		m.Authoritative = true
+		w.WriteMsg(m)
+	}))
+	if m := resolve(t, New(l.options(root)), "empty.", dns.TypeAAAA); m.Rcode != dns.RcodeSuccess || len(m.Answer) != 0 {
+		t.Errorf("%v", m)
+	}
+}
+
+// Someone forges UDP and cuts TCP to every server of a zone: two of them are tried, none is marked down.
+func TestCutPathIsGivenUpEarly(t *testing.T) {
+	setFastTimeouts(t)
+	const name = "averylongnamesothatitscasechanges."
+	for kind, forge := range map[string]func(q *dns.Msg) *dns.Msg{
+		"no such name": func(q *dns.Msg) *dns.Msg { return response(q, dns.RcodeNameError) },
+		"the question in lower case": func(q *dns.Msg) *dns.Msg {
+			q.Question[0].Name = strings.ToLower(q.Question[0].Name)
+			return answer(q, 60)
+		},
+	} {
+		l := newLab(t)
+		var asked atomic.Int32
+		var roots []string
+		for i := 0; i < 5; i++ {
+			roots = append(roots, onPath(l, true, func(q *dns.Msg) *dns.Msg {
+				asked.Add(1)
+				return forge(q)
+			}))
+		}
+		r := New(l.options(roots...))
+		if m := resolve(t, r, name, dns.TypeA); m.Rcode != dns.RcodeServerFailure {
+			t.Errorf("%s: %v", kind, m)
+		}
+		if n := asked.Load(); n != 2 {
+			t.Errorf("%s: %d servers asked, want 2", kind, n)
+		}
+		for _, a := range roots {
+			if r.rec.isDown(netip.MustParseAddrPort(a)) {
+				t.Errorf("%s: %s answered and is marked down", kind, a)
+			}
+		}
+	}
+}
+
+// AA on an answer that only names the zone's own servers says nothing about the name.
+func TestLameWithAA(t *testing.T) {
+	ns := &dns.NS{Hdr: dns.RR_Header{Name: "z.", Rrtype: dns.TypeNS, Class: dns.ClassINET}, Ns: "ns.z."}
+	m := &dns.Msg{MsgHdr: dns.MsgHdr{Authoritative: true}, Ns: []dns.RR{ns}}
+	if !lame(m, "z.", "www.z.") {
+		t.Error("taken for an answer")
+	}
+	m.Ns = nil
+	if lame(m, "z.", "www.z.") {
+		t.Error("an empty authoritative answer is called lame")
+	}
+}
+
+// An old server: no EDNS, no AA, and it echoes the question in lower case over TCP only. Its TCP answer counts.
+func TestOldServerOverTCP(t *testing.T) {
+	l := newLab(t)
+	root := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		if _, udp := w.RemoteAddr().(*net.UDPAddr); !udp {
+			q.Question[0].Name = strings.ToLower(q.Question[0].Name)
+		}
+		if q.IsEdns0() != nil {
+			w.WriteMsg(response(q, dns.RcodeFormatError))
+			return
+		}
+		w.WriteMsg(answer(q, 60))
+	}))
+	const name = "averylongnamesothatitscasechanges."
+	if m := resolve(t, New(l.options(root)), name, dns.TypeA); !hasA(m, name, "192.0.2.1") {
+		t.Errorf("%v", m)
 	}
 }
