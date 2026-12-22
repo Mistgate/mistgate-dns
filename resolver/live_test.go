@@ -2,7 +2,10 @@ package resolver
 
 import (
 	"context"
+	"net"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,4 +54,64 @@ func TestLiveRecursion(t *testing.T) {
 		}
 	}
 	t.Logf("%+v", r.Stats())
+}
+
+// TestLiveRecursionPopularNames says how often popular names need TCP or the fallback, and who answers a forwarder check.
+// The shares are logged: they depend on the network and are for people to read.
+func TestLiveRecursionPopularNames(t *testing.T) {
+	if os.Getenv("RESOLVER_LIVE") == "" {
+		t.Skip("set RESOLVER_LIVE=1 on a clean network")
+	}
+	doh := []string{"https://9.9.9.9/dns-query", "https://1.1.1.1/dns-query"}
+	f := New(Options{Upstreams: doh})
+	for _, up := range append(doh[:2:2], "9.9.9.9", "1.1.1.1", "8.8.8.8", "127.0.0.53") {
+		start := time.Now()
+		f.check(up)
+		checked(t, f, up)
+		t.Logf("%-28s alive=%v %v", up, !f.isDead(up), time.Since(start).Round(time.Millisecond))
+	}
+	var tcp, failed atomic.Int32
+	r := New(Options{CacheBytes: 4 << 20, Fallback: doh, Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if network == "tcp" && strings.HasSuffix(addr, ":53") {
+			tcp.Add(1)
+			if err != nil {
+				failed.Add(1)
+			}
+		}
+		return c, err
+	}})
+	names := strings.Fields(`www.google.com www.youtube.com www.facebook.com www.instagram.com web.whatsapp.com x.com www.reddit.com
+		www.wikipedia.org www.amazon.com www.netflix.com www.microsoft.com login.live.com www.apple.com www.icloud.com
+		www.linkedin.com www.twitch.tv discord.com telegram.org www.tiktok.com www.bing.com www.ebay.com www.paypal.com
+		www.cloudflare.com www.akamai.com www.fastly.com github.com gitlab.com stackoverflow.com www.spotify.com
+		store.steampowered.com www.roblox.com www.epicgames.com openai.com claude.ai www.bbc.co.uk www.nytimes.com
+		www.cnn.com www.amazon.co.jp www.yahoo.co.jp www.baidu.com www.taobao.com www.aliexpress.com yandex.ru vk.com
+		ok.ru mail.ru www.gosuslugi.ru www.sberbank.ru www.ozon.ru www.wildberries.ru www.avito.ru rutube.ru
+		www.dw.com www.lemonde.fr www.spiegel.de www.booking.com www.airbnb.com www.uber.com www.zoom.us www.dropbox.com`)
+	total, viaFallback, slow, bad := 0, 0, 0, 0
+	for _, name := range names {
+		for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeHTTPS} {
+			total++
+			dialled, fallbacks := tcp.Load(), r.Stats().Fallbacks
+			q := new(dns.Msg)
+			q.SetQuestion(dns.Fqdn(name), qtype)
+			start := time.Now()
+			m := unpack(t, r.ExchangeTCP(context.Background(), pack(q), ""))
+			d, fallback := time.Since(start), r.Stats().Fallbacks > fallbacks
+			if fallback {
+				viaFallback++
+			}
+			if d > 500*time.Millisecond {
+				slow++
+			}
+			if m.Rcode != dns.RcodeSuccess {
+				bad++
+			}
+			if fallback || tcp.Load() > dialled || d > 500*time.Millisecond || m.Rcode != dns.RcodeSuccess {
+				t.Logf("%-26s %-5s %s tcp=%d fallback=%v %v", name, dns.TypeToString[qtype], dns.RcodeToString[m.Rcode], tcp.Load()-dialled, fallback, d.Round(time.Millisecond))
+			}
+		}
+	}
+	t.Logf("SUMMARY %d questions: %d through the fallback, %d over 500 ms, %d not NOERROR; TCP %d, failed %d; %+v", total, viaFallback, slow, bad, tcp.Load(), failed.Load(), r.Stats())
 }
