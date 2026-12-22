@@ -1060,10 +1060,18 @@ func TestBrokenZoneDoesNotTripTheBreaker(t *testing.T) {
 			t.Fatalf("query %d: %v", i, m)
 		}
 	}
-	for end := time.Now().Add(5 * time.Second); own.Load() == 0 && time.Now().Before(end); {
+	checked := func() bool {
+		b := &r.rec.breaker
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return !b.next.IsZero()
+	}
+	for end := time.Now().Add(5 * time.Second); !checked() && time.Now().Before(end); {
 		time.Sleep(time.Millisecond)
 	}
-	time.Sleep(100 * time.Millisecond) // the answer of com has to arrive
+	for i := range 5 { // the failures go on, but recursion was checked just now
+		resolve(t, r, fmt.Sprintf("c%d.broken.test.", i), dns.TypeA)
+	}
 	if m := resolve(t, r, "www.test.", dns.TypeA); !hasA(m, "www.test.", "192.0.2.1") {
 		t.Errorf("the answer is not from recursion: %v", m)
 	}

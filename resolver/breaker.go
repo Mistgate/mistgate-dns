@@ -26,9 +26,10 @@ type breaker struct {
 		id            int64 // which slot of time this counts; stale slots are reset on use
 		total, failed int
 	}
-	until time.Time
-	next  time.Time // when recursion may be checked again
-	trips uint64
+	until    time.Time
+	checking bool      // a check of recursion is running
+	next     time.Time // when recursion may be checked again
+	trips    uint64
 }
 
 // open reports whether recursion may be tried now.
@@ -39,8 +40,8 @@ func (b *breaker) open(now time.Time) bool {
 }
 
 // record notes one recursion outcome and says whether recursion has to be checked: the window holds enough recent
-// failures, and nobody was told so lately. The failures alone prove nothing: one client asking for the names of a broken
-// zone makes any number of them, and recursion is skipped for everyone.
+// failures, and it was not checked just now. The caller then has to call checked. The failures alone prove nothing: one
+// client asking for the names of a broken zone makes any number of them, and recursion is skipped for everyone.
 func (b *breaker) record(now time.Time, failed bool) (check bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -64,19 +65,22 @@ func (b *breaker) record(now time.Time, failed bool) (check bool) {
 			failures += b.slots[i].failed
 		}
 	}
-	if total < breakerMin || failures*100 <= total*breakerPercent || now.Before(b.until) || now.Before(b.next) {
+	if total < breakerMin || failures*100 <= total*breakerPercent || now.Before(b.until) || now.Before(b.next) || b.checking {
 		return false
 	}
-	b.next = now.Add(breakerCheck)
+	b.checking = true
 	return true
 }
 
-// trip skips recursion from now on, for breakerHold.
-func (b *breaker) trip(now time.Time) {
+// checked ends the check that record asked for. If recursion does not work, it is skipped from now on, for breakerHold.
+func (b *breaker) checked(now time.Time, works bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.until = now.Add(breakerHold)
-	b.trips++
+	b.checking, b.next = false, now.Add(breakerCheck)
+	if !works {
+		b.until = now.Add(breakerHold)
+		b.trips++
+	}
 }
 
 func (b *breaker) count() uint64 {
