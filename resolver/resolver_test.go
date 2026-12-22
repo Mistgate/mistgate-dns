@@ -137,7 +137,7 @@ func TestSuspiciousUDP(t *testing.T) {
 	}
 	r := New(Options{Upstreams: []string{addr}, Dial: dial})
 	m := unpack(t, r.Exchange(context.Background(), testQuery(t, 1), "a"))
-	if m.Rcode != dns.RcodeSuccess || len(m.Answer) != 1 || calls.Load() != 2 {
+	if m.Rcode != dns.RcodeSuccess || len(m.Answer) != 1 || calls.Load() < 2 { // the check of the forwarder dials too
 		t.Fatalf("forged answer accepted: %v calls %d", m, calls.Load())
 	}
 }
@@ -552,7 +552,12 @@ func TestDoHRedirect(t *testing.T) {
 
 func TestPrefetchOnce(t *testing.T) {
 	var count atomic.Int32
-	addr := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { count.Add(1); w.WriteMsg(response(q, dns.RcodeServerFailure)) }))
+	addr := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		if q.Question[0].Name == "example.test." { // not the check of the forwarder
+			count.Add(1)
+		}
+		w.WriteMsg(response(q, dns.RcodeServerFailure))
+	}))
 	r := New(Options{Upstreams: []string{addr}, CacheBytes: 65536})
 	q := unpack(t, testQuery(t, 1))
 	k := cacheKey(q)
