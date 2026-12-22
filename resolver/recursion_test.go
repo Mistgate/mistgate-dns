@@ -2138,3 +2138,22 @@ func TestCutPathIsGivenUpEarly(t *testing.T) {
 		}
 	}
 }
+
+// An old server: no EDNS, no AA, and it echoes the question in lower case over TCP only. Its TCP answer counts.
+func TestOldServerOverTCP(t *testing.T) {
+	l := newLab(t)
+	root := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		if _, udp := w.RemoteAddr().(*net.UDPAddr); !udp {
+			q.Question[0].Name = strings.ToLower(q.Question[0].Name)
+		}
+		if q.IsEdns0() != nil {
+			w.WriteMsg(response(q, dns.RcodeFormatError))
+			return
+		}
+		w.WriteMsg(answer(q, 60))
+	}))
+	const name = "averylongnamesothatitscasechanges."
+	if m := resolve(t, New(l.options(root)), name, dns.TypeA); !hasA(m, name, "192.0.2.1") {
+		t.Errorf("%v", m)
+	}
+}
