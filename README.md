@@ -13,7 +13,7 @@
 <a href="#status"><img alt="Status: before v1" src="https://img.shields.io/badge/status-before%20v1-f2c46b"></a>
 </p>
 
-<p><a href="#what-it-is"><b>What it is</b></a> · <a href="#the-path-of-a-query"><b>Path of a query</b></a> · <a href="#what-it-does"><b>Features</b></a> · <a href="#quick-start"><b>Quick start</b></a> · <a href="#what-it-does-not-do"><b>Limits</b></a> · <a href="#tests"><b>Tests</b></a></p>
+<p><a href="#what-it-is"><b>What it is</b></a> · <a href="#the-path-of-a-query"><b>Path of a query</b></a> · <a href="#what-it-does"><b>Features</b></a> · <a href="#quick-start"><b>Quick start</b></a> · <a href="#what-it-does-not-do"><b>What is missing</b></a> · <a href="#tests"><b>Tests</b></a> · <a href="#in-mistgate"><b>In Mistgate</b></a></p>
 
 <p><b>English</b> · <a href="README.ru.md">Русский</a></p>
 
@@ -30,22 +30,23 @@ Young, and before v1: the API may change with any version.
 ## What it is
 
 - **A Go library.** You hand it a DNS query as bytes and get the answer as bytes.
-- **It runs inside the Mistgate node agent.** There, people's queries reach it through the VPN tunnel.
+- **Made for the Mistgate node agent**, where people's queries are to reach it through the VPN tunnel.
 - **Not a program.** There is no command to install and no configuration file.
 - **Not a server.** It opens no port. Whoever calls it decides where queries come from.
 
 ## Why
 
-Otherwise the DNS of people in a VPN goes to a public resolver, and whoever runs it sees every name they open. With this library the node looks the names up itself, starting from the root servers.
+Otherwise the DNS of people in a VPN usually goes to a public resolver, and whoever runs it sees every name they open. With this library the node looks the names up itself, starting from the root servers.
 
 That moves trust, it does not remove it. This is who still sees what:
 
 | Who | What they see |
 |---|---|
 | The root servers | The node's address and, for most names, only the last label: `com`, not `www.example.com` |
-| The servers of a zone | The node's address and the name asked in that zone. Not the person's address: it is not sent, and EDNS Client Subnet is removed from queries |
-| The node's hosting provider and the networks on the way | Queries to root and zone servers in the clear, on port 53 |
-| The fallback servers | The full name, for the queries that go to them |
+| The servers of a zone | The node's address and the name down to their own level: those of `com` see `example.com`, those of `example.com` see `www.example.com`. Not the person's address: it is not sent, and EDNS Client Subnet is removed from queries |
+| The node's hosting provider and the networks on the way | Queries to root and zone servers in the clear, on port 53. The same for a server you set as plain DNS |
+| Servers in `Fallback` and `Upstreams` | The node's address and the full name, for the queries that go to them |
+| Other people on the node | Not who asked, but that somebody asked for a name recently: the cache is shared, and an answer from it is faster and has a shorter TTL |
 | Whoever runs the node | Everything: the library writes no log, but it runs in their process |
 
 **A query goes to a fallback server**, if you have set any, when:
@@ -53,6 +54,8 @@ That moves trust, it does not remove it. This is who still sees what:
 - recursion fails, or gives no answer in 1.5 seconds;
 - the [circuit breaker](#when-something-breaks) has switched recursion off for a minute;
 - recursion is switched off with `NoRecursion`.
+
+The circuit breaker is shared by all clients. On a quiet node one client that asks for many broken names can trip it, and then everybody's queries go to the fallback servers for a minute.
 
 With `Upstreams` set there is no recursion at all: those servers get every query that is not answered locally.
 
@@ -72,8 +75,8 @@ flowchart TD
     W --> D{"Looks forged?"}
     D -- no --> S["Stored in the cache"]
     D -- yes --> T["Asked again over TCP"]
-    T -- confirmed --> S
-    T -- "not confirmed,<br/>one more server tried" --> F["Fallback servers"]
+    T -- "answer over TCP" --> S
+    T -- "no answer over TCP<br/>from two servers" --> F["Fallback servers"]
     W -- "failed, or over 1.5 s" --> F
     F -- answer --> S
     F -- "no answer" --> E["Expired answer if there is one,<br/>else SERVFAIL"]
@@ -81,27 +84,31 @@ flowchart TD
     E --> OUT
 ```
 
-The block list step is there only when the caller passes a list. The diagram leaves out `Upstreams`: with them set, "Recursion" and "Fallback servers" become "the servers in `Upstreams`".
+The block list step is there only when the caller passes a list. The diagram leaves out:
+
+- **`Upstreams`:** with them set, those servers take the place of everything between "In the cache?" and "Stored in the cache".
+- **The circuit breaker and `NoRecursion`:** they skip recursion.
+- **The 1.8 seconds** after which an expired answer is given without waiting for a new one.
 
 ## What it does
 
 ### Recursion
 
-- **From the root:** 13 root server addresses are built in, 26 with `IPv6`. The cache keeps which servers are responsible for a zone, for an hour at most.
-- **Shortened names** (QNAME minimisation, [RFC 9156](https://www.rfc-editor.org/rfc/rfc9156), relaxed mode): each server is asked for one label more than its own zone. A server that answers such a question oddly gets the full name, and so does everyone after 10 shortened queries for one name.
+- **From the root:** 13 root server addresses are built in, 26 with `IPv6`. Which servers are responsible for a zone is remembered for an hour at most, even without a cache.
+- **Shortened names** (QNAME minimisation, [RFC 9156](https://www.rfc-editor.org/rfc/rfc9156)): each server is asked for one label more than its own zone. A server that answers such a question oddly gets the full name. After 10 shortened queries in one lookup only full names are sent.
 - **CNAME and DNAME chains** ([RFC 6672](https://www.rfc-editor.org/rfc/rfc6672)): followed up to 8 CNAMEs. The target is always looked up again from its own zone.
 - **Choice of a server:** the one that has been answering fastest. About one query in 20 goes to the second fastest, to notice changes. A server that timed out goes to the end of the queue for 30 seconds, one that refused a zone for 5 minutes.
 - **A budget:** one lookup may send 32 queries and take 5 seconds, 0.7 seconds for each exchange. A hostile zone cannot send the node around forever.
 
 ### Protection against forged answers
 
-- **Hard to guess** ([RFC 5452](https://www.rfc-editor.org/rfc/rfc5452)): a random ID and a new socket for every query to a root or zone server, and random upper and lower case in the name (0x20), which the answer has to repeat.
-- **Asked again over TCP:** a UDP answer in the wrong case, without the authoritative flag, or saying "no such name" without the SOA record that belongs there. The last one is what injected blocking answers look like. If TCP does not confirm it, the answer is thrown away.
+- **Hard to guess** ([RFC 5452](https://www.rfc-editor.org/rfc/rfc5452)): a random ID and a new socket for every query to a root or zone server, and random upper and lower case in the name (0x20), which the answer has to repeat. A server that does not repeat it over TCP either is asked without it for an hour.
+- **Asked again over TCP:** a UDP answer in the wrong case, without the authoritative flag, or saying "no such name" or "no such record" without an SOA record. The last kind is common among injected blocking answers. The TCP answer is used instead; if there is none, the UDP answer is thrown away.
 - **Only what a server is responsible for:** records outside its zone are ignored, addresses of name servers included.
 - **No name servers in private networks:** a zone cannot point the node at private, loopback and other special addresses.
 - **Fallback servers too:** a "no such name" without SOA from one of them counts only when no other knows better.
 
-This does not stop someone who can change TCP connections on port 53 as well. DNS over HTTPS or TLS to a fallback server is encrypted, but it is used only when recursion has failed, not to check it.
+**These checks catch blind guesses and crude forgeries only.** Someone on the way who sees the query can forge a UDP answer that passes all of them, or a referral to name servers of their own. Someone who can change TCP connections passes the TCP check too. Only DNSSEC would catch that, and it is [not validated](#what-it-does-not-do). A fallback server over HTTPS or TLS is not used to check recursion, only instead of it.
 
 ### Cache
 
@@ -114,12 +121,12 @@ This does not stop someone who can change TCP connections on port 53 as well. DN
 ### Blocking by a list
 
 - **The caller brings the list** with each query to `ExchangeBlocking`. Clients with and without a list share one cache.
-- **A listed name** is blocked with everything below it. An exception (`@name`) is stronger, whatever is blocked above or below it.
-- **CNAMEs are checked too:** an answer that leads to a listed name is blocked, so a tracker cannot hide behind a name of the site.
+- **A listed name** is blocked with everything below it. An exception (`@name`) covers everything below it too and is stronger than any block. Where its CNAMEs lead is not checked.
+- **CNAMEs are checked too:** an answer that leads to a listed name is blocked, so a tracker cannot hide behind a CNAME of the site. More than 16 CNAMEs in one answer count as blocked.
 - **The answer:** `0.0.0.0` for A, `::` for AAAA, "no such record" for everything else, for 60 seconds.
 - **Memory:** 8 bytes a name, up to a million names. Only a part of a hash is kept; in a full list the chance that an innocent name is taken for a listed one is under 1 in 10¹².
 
-The library has no list of its own. The format is one name per line, after a header line:
+The library has no list of its own. The format is one name per line, after a header line. Names are lower case, in punycode, with at least one dot and none at the end. One wrong or empty line, and the whole list is refused:
 
 ```text
 # mistgate blocklist 1
@@ -129,11 +136,11 @@ ads.example.com
 
 ### Limits for each client
 
-A client is whatever name the caller passes; in Mistgate it is a person. The empty name has no limits: it is for the program's own lookups.
+A client is whatever name the caller passes; in Mistgate it is a person, with AmneziaWG an address in the tunnel. The empty name has no limits of its own: it is for the program's own lookups.
 
 - **Rate:** 50 queries a second on average, 200 at once. Above that the answer is REFUSED.
-- **Waiting queries:** 64 at a time may wait for other servers. One more waits up to a second for its turn, then gets SERVFAIL, or an expired answer if there is one.
-- **All clients together:** 512 lookups at a time.
+- **Waiting queries:** 64 at a time may wait for other servers. One more gets an expired answer at once if there is one. If not, it waits up to a second for its turn, then gets SERVFAIL.
+- **All clients together:** 512 lookups at a time. Above that SERVFAIL or an expired answer, at once.
 - **Message size:** 4096 bytes for a query, 16384 for an answer from a server. Messages built to take a lot of memory when unpacked are refused before that.
 
 ### When something breaks
@@ -145,7 +152,7 @@ A client is whatever name the caller passes; in Mistgate it is a person. The emp
 
 ### Local names
 
-Names that mean something only in a home network, or nowhere, are answered at once with "no such name". The root servers do not hear about somebody's printer.
+Names that mean something only in a home network, or nowhere, are answered at once with "no such name". The root servers do not hear about `printer.lan`. A name outside this list, such as a bare `printer`, does reach them.
 
 - **Always:** `localhost`, `invalid`, `onion`.
 - **Unless `Upstreams` is set** (a company's own servers may know them): `local`, `lan`, `home`, `home.arpa`, `internal`, `localdomain` and the reverse zones of private and reserved addresses ([RFC 6303](https://www.rfc-editor.org/rfc/rfc6303), [RFC 7793](https://www.rfc-editor.org/rfc/rfc7793)).
@@ -157,6 +164,10 @@ You need Go 1.25 or newer.
 
 ```sh
 go get github.com/mistgate/mistgate-dns@latest
+```
+
+```go
+import "github.com/mistgate/mistgate-dns/resolver"
 ```
 
 ```go
@@ -199,6 +210,12 @@ One `Resolver` serves any number of goroutines. It needs no closing.
 | `Check(ctx)` | The self check |
 | `Stats()` | The counters |
 
+Good to know:
+
+- **No errors from the three `Exchange` calls.** A failed lookup is an answer with SERVFAIL, so check `Rcode`.
+- **`ctx` does not cut a lookup short.** Others may be waiting for the same one, so it goes on for up to 5 seconds, plus up to a second of waiting for a turn.
+- **Names in answers may come in mixed case,** like `eXaMPle.com`. DNS names are compared without regard to case.
+
 ### Options
 
 | Field | Default | What it is |
@@ -209,7 +226,7 @@ One `Resolver` serves any number of goroutines. It needs no closing.
 | `NoRecursion` | `false` | Never ask the root servers. Without `Upstreams` every query goes to `Fallback` |
 | `IPv6` | `false` | Also ask root and zone servers over IPv6. AAAA records are answered either way |
 | `Roots` | the built-in addresses | Other root servers |
-| `Dial` | Go's `net.Dialer` | How connections are opened, for example through a certain interface |
+| `Dial` | Go's `net.Dialer` | How connections are opened, for example through a certain interface. For `udp` it has to return a `net.PacketConn` too, as Go's own dialer does |
 | `RootCAs` | those of the system | Certificates trusted for DNS over HTTPS and TLS |
 
 A server in `Fallback` and `Upstreams` is an IP address, never a name. `New` does not check them: one that is written wrong never answers.
@@ -217,12 +234,15 @@ A server in `Fallback` and `Upstreams` is an IP address, never a name. `New` doe
 | Form | Transport |
 |---|---|
 | `https://9.9.9.9/dns-query` | DNS over HTTPS; the certificate has to be valid for the address |
-| `9.9.9.9:853` | DNS over TLS; the same |
+| `9.9.9.9:853` | DNS over TLS, on port 853 only; the same |
 | `9.9.9.9` or `9.9.9.9:53` | Plain DNS, TCP first, then UDP |
 
 ### Counters
 
 `Stats` returns totals since `New`. They hold no names and no clients.
+
+<details>
+<summary>All counters</summary>
 
 | Field | What it counts |
 |---|---|
@@ -238,13 +258,15 @@ A server in `Fallback` and `Upstreams` is an IP address, never a name. `New` doe
 | `Fallbacks` | Lookups handed to `Fallback`, those with `NoRecursion` included |
 | `UpstreamErrors` | Failures of servers in `Upstreams`. Those in `Fallback` are not counted |
 | `BreakerTrips` | How often the circuit breaker switched on |
-| `Panics` | Errors in the code that were caught; the client got SERVFAIL. Should be 0 |
+| `Panics` | Errors in the code that were caught. Should be 0 |
+
+</details>
 
 ## What it does not do
 
 **Not in the code:**
 
-- **DNSSEC is not validated.** Recursion does not ask for signatures either, so a client that validates by itself gets none. From a server in `Upstreams` or `Fallback` its "validated" flag is passed on unchecked.
+- **DNSSEC is not validated.** Recursion does not ask for signatures either, so a client that validates by itself gets none from it. From a server in `Upstreams` or `Fallback` its "validated" flag is passed on unchecked.
 - **No listener:** no UDP or TCP server, no DNS over HTTPS or TLS for clients.
 - **No encryption to root and zone servers.**
 - **No protection against DNS rebinding:** a public name that points at a private address is answered as it is.
@@ -295,14 +317,15 @@ In the same run 11 other queries took from 20 ms to 1.06 s the first time and un
 
 ## In Mistgate
 
-The owner of a panel switches the resolver on for each node. This is how the code on Mistgate's `main` branch uses it, planned for v0.2.4-dev.3:
+**Not released yet.** This is how the code on Mistgate's `main` branch uses it. The owner of a panel will switch it on for each node.
 
-- **Where it answers:** `192.0.2.53` inside the VPN tunnel, and `192.0.2.54` for those who also want ads blocked. These addresses are reserved for documentation and lead nowhere on the internet.
+- **Where it answers:** `192.0.2.53` inside the VPN tunnel, and `192.0.2.54` for those who also want ads blocked. Until the node has received its list, the second one blocks nothing. These addresses are reserved for documentation and lead nowhere on the internet.
 - **Who gets it:** only people whose DNS preset hands out that address.
-- **Fallback servers:** Quad9 and Cloudflare over HTTPS, then the DNS of the server itself. A node with DNS servers of its own set in the panel asks only those, through `Upstreams`.
-- **Switched off later:** a node whose address people already have goes on answering, but only forwards (`NoRecursion`) and blocks nothing.
+- **Fallback servers:** Quad9 and Cloudflare over HTTPS, then the DNS of the server itself. That last one is asked in the clear and may forge answers.
+- **DNS servers set for the node in the panel** replace all this: there is no recursion then, and those servers see every name (`Upstreams`).
+- **Switched off later:** a node whose resolver address may be in people's subscriptions goes on answering, but blocks nothing and only forwards. All names then go to Quad9, Cloudflare or the server's own DNS, or to the servers set in the panel; without encryption if HTTPS does not work.
 - **Cache:** 1/32 of the server's memory, from 8 to 64 MiB.
-- **Block lists:** the panel builds them from HaGeZi Multi NORMAL, the AdGuard DNS filter and the owner's rules, and hands them to the nodes.
+- **Block list:** the panel builds one from HaGeZi Multi NORMAL, the AdGuard DNS filter and the owner's rules, and hands it to the nodes.
 
 | Project | What it is |
 |---|---|
