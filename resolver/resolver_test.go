@@ -890,7 +890,7 @@ func TestOneClientCannotHoldEverySlot(t *testing.T) {
 		}
 	}
 	start := time.Now()
-	if m := ask(1000, "greedy"); m.Rcode != dns.RcodeServerFailure || time.Since(start) > 500*time.Millisecond {
+	if m := ask(1000, "greedy"); m.Rcode != dns.RcodeServerFailure || time.Since(start) < clientWait || time.Since(start) > clientWait+time.Second {
 		t.Errorf("one query too many: %v after %v", m.Rcode, time.Since(start))
 	}
 	if len(r.slots) != maxClientBusy {
@@ -976,7 +976,7 @@ func TestBackgroundQueriesCountForTheClient(t *testing.T) {
 		r.bucketMu.Lock()
 		defer r.bucketMu.Unlock()
 		for _, v := range r.busy {
-			n += v
+			n += len(v.slots)
 		}
 		return n
 	}
@@ -1260,5 +1260,79 @@ func TestForwarderRcodeIsNotAnAnswer(t *testing.T) {
 		if m := unpack(t, New(opts).Exchange(context.Background(), testQuery(t, 1), "")); len(m.Answer) != 1 {
 			t.Errorf("%v", m)
 		}
+	}
+}
+
+// A query over the client's number gets its turn when another of them finishes.
+func TestClientWaitsForItsTurn(t *testing.T) {
+	release := make(chan struct{})
+	addr := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		if q.Question[0].Name == "last.example." {
+			w.WriteMsg(answer(q, 60))
+			return
+		}
+		<-release
+		w.WriteMsg(answer(q, 60))
+	}))
+	r := New(Options{Upstreams: []string{addr}})
+	ask := func(name string) *dns.Msg {
+		q := new(dns.Msg)
+		q.SetQuestion(name, dns.TypeA)
+		return unpack(t, r.Exchange(context.Background(), pack(q), "page"))
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < maxClientBusy; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); ask(fmt.Sprintf("n%d.example.", i)) }()
+	}
+	for deadline := time.Now().Add(5 * time.Second); len(r.slots) < maxClientBusy; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d queries wait", len(r.slots))
+		}
+	}
+	time.AfterFunc(100*time.Millisecond, func() { close(release) })
+	if m := ask("last.example."); len(m.Answer) != 1 {
+		t.Errorf("refused: %v", m)
+	}
+	wg.Wait()
+	if len(r.busy) != 0 {
+		t.Errorf("%d shares left", len(r.busy))
+	}
+}
+
+// Encrypted forwarders that a network drops without a word leave time for the last one, on the very first query.
+func TestSilentForwardersLeaveTimeForTheLast(t *testing.T) {
+	good := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(answer(q, 60)) }))
+	list := []string{"https://9.9.9.9/dns-query", "https://1.1.1.1/dns-query", good}
+	for name, opts := range map[string]Options{"fallback": {Fallback: list}, "upstreams": {Upstreams: list}} {
+		opts.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			switch {
+			case addr == good:
+				return (&net.Dialer{}).DialContext(ctx, network, addr)
+			case strings.HasSuffix(addr, ":443"):
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return nil, errors.New("no roots here")
+		}
+		if m := unpack(t, New(opts).Exchange(context.Background(), testQuery(t, 1), "")); len(m.Answer) != 1 {
+			t.Errorf("%s: the last one was not asked: %v", name, m)
+		}
+	}
+}
+
+// A forwarder whose TCP is dropped without a word is still reached over UDP within its part of the time.
+func TestSilentTCPLeavesTimeForUDP(t *testing.T) {
+	good := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(answer(q, 60)) }))
+	r := New(Options{Upstreams: []string{good, "192.0.2.1", "192.0.2.2", "192.0.2.3"}, Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if network == "udp" && addr == good {
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}})
+	start := time.Now()
+	if m := unpack(t, r.Exchange(context.Background(), testQuery(t, 1), "")); len(m.Answer) != 1 || time.Since(start) > 1200*time.Millisecond {
+		t.Errorf("%v after %v", m, time.Since(start))
 	}
 }
