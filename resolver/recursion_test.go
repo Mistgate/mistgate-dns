@@ -1061,7 +1061,7 @@ func TestBrokenZoneDoesNotTripTheBreaker(t *testing.T) {
 		}
 	}
 	checked := func() bool {
-		b := &r.rec.breaker
+		b := r.rec.breaker
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		return !b.next.IsZero()
