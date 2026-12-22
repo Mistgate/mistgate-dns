@@ -21,8 +21,8 @@ const (
 	srttDivisor = 8    // srtt = 7/8 old + 1/8 new
 )
 
-// expiryMap is a bounded map of keys to expiry times. When it is full the entry
-// that expires first is dropped.
+// expiryMap is a bounded map of keys to expiry times. When it is full any one
+// entry is dropped: a search for the best one would walk it all under the lock.
 type expiryMap struct {
 	mu  sync.Mutex
 	m   map[string]time.Time
@@ -45,28 +45,12 @@ func (e *expiryMap) set(key string, until time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if _, ok := e.m[key]; !ok && len(e.m) >= e.max {
-		e.prune(time.Now())
+		for k := range e.m {
+			delete(e.m, k)
+			break
+		}
 	}
 	e.m[key] = until
-}
-
-// prune drops expired entries and, when nothing was expired, the entry that
-// expires first. The caller holds the lock.
-func (e *expiryMap) prune(now time.Time) {
-	oldest := ""
-	var oldestAt time.Time
-	for k, t := range e.m {
-		if !now.Before(t) {
-			delete(e.m, k)
-			continue
-		}
-		if oldest == "" || t.Before(oldestAt) {
-			oldest, oldestAt = k, t
-		}
-	}
-	if len(e.m) >= e.max && oldest != "" {
-		delete(e.m, oldest)
-	}
 }
 
 // rttState is the smoothed round-trip time of one server.

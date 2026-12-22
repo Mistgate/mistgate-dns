@@ -193,6 +193,7 @@ const (
 	maxQuery        = 4096
 	maxReply        = 16384
 	maxReplyRecords = 400
+	maxAuthority    = 64 // a referral names 13 servers, a signed one has a few records more
 )
 
 // plausibleQuery says whether a client's message can be a query: one question, no answers, at most OPT and a signature.
@@ -208,7 +209,7 @@ func plausibleQuery(b []byte) bool {
 // plausibleReply says whether an upstream's message may be unpacked. HIP is the one type miekg/dns reads a whole list of
 // compressed names from: a single record of 64 KiB takes 34 MiB. Nobody asks for it here.
 func plausibleReply(b []byte) bool {
-	return len(b) >= 12 && len(b) <= maxReply && binary.BigEndian.Uint16(b[4:]) <= 1 &&
+	return len(b) >= 12 && len(b) <= maxReply && binary.BigEndian.Uint16(b[4:]) <= 1 && binary.BigEndian.Uint16(b[8:]) <= maxAuthority &&
 		int(binary.BigEndian.Uint16(b[6:]))+int(binary.BigEndian.Uint16(b[8:]))+int(binary.BigEndian.Uint16(b[10:])) <= maxReplyRecords &&
 		eachRecord(b, func(rrtype uint16) bool { return rrtype != dns.TypeHIP })
 }

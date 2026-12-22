@@ -2081,3 +2081,60 @@ func TestServerThatNeverEchoesTheCase(t *testing.T) {
 		t.Errorf("%d queries over UDP and %d over TCP, want 3 and 1", udp.Load(), tcp.Load())
 	}
 }
+
+// Every server of a zone marked down is still better than an answer nobody gives.
+func TestDownServerIsTheLastResort(t *testing.T) {
+	setFastTimeouts(t)
+	l := newLab(t)
+	rootIP, goodIP, badIP := l.reserve(), l.reserve(), l.reserve()
+	l.serveAt(goodIP, newZone("z.").a("www.z.", "192.0.2.4", 60))
+	l.serveAt(badIP, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(response(q, dns.RcodeRefused)) }))
+	root := newZone(".")
+	root.delegate("z.", 300, nsGlue{"a.z.", goodIP}, nsGlue{"b.z.", badIP})
+	r := New(l.options(l.serveAt(rootIP, root)))
+	a := netip.MustParseAddr(goodIP)
+	r.rec.markDown(netip.AddrPortFrom(a, l.ports[a]))
+	if m := resolve(t, r, "www.z.", dns.TypeA); !hasA(m, "www.z.", "192.0.2.4") {
+		t.Errorf("the server marked down was not asked: %v", m)
+	}
+}
+
+// An empty answer of the zone's own server without SOA, confirmed over TCP, means the name has no such record.
+func TestAuthoritativeNODATAWithoutSOA(t *testing.T) {
+	l := newLab(t)
+	root := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(q)
+		m.Authoritative = true
+		w.WriteMsg(m)
+	}))
+	if m := resolve(t, New(l.options(root)), "empty.", dns.TypeAAAA); m.Rcode != dns.RcodeSuccess || len(m.Answer) != 0 {
+		t.Errorf("%v", m)
+	}
+}
+
+// Someone forges UDP and cuts TCP to every server of a zone: two of them are tried, none is marked down.
+func TestCutPathIsGivenUpEarly(t *testing.T) {
+	setFastTimeouts(t)
+	l := newLab(t)
+	var asked atomic.Int32
+	var roots []string
+	for i := 0; i < 5; i++ {
+		roots = append(roots, onPath(l, true, func(q *dns.Msg) *dns.Msg {
+			asked.Add(1)
+			return response(q, dns.RcodeNameError)
+		}))
+	}
+	r := New(l.options(roots...))
+	if m := resolve(t, r, "blocked.", dns.TypeA); m.Rcode != dns.RcodeServerFailure {
+		t.Errorf("%v", m)
+	}
+	if n := asked.Load(); n != 2 {
+		t.Errorf("%d servers asked, want 2", n)
+	}
+	for _, a := range roots {
+		if r.rec.isDown(netip.MustParseAddrPort(a)) {
+			t.Errorf("%s answered and is marked down", a)
+		}
+	}
+}
