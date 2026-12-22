@@ -18,6 +18,7 @@ const (
 	blocklistHeader = "# mistgate blocklist 1"
 	maxBlocklist    = 1_000_000 // names
 	blockedTTL      = 60        // seconds: a name taken off the list works again soon
+	maxListCNAMEs   = 16        // in one answer: each costs a lookup per label, for every client, even from the cache
 )
 
 // Blocklist is a set of names that are not resolved, each with everything below it, and of exceptions from it. It never
@@ -98,10 +99,15 @@ func (l *Blocklist) find(name string) (blocked, allowed bool) {
 	return blocked, false
 }
 
-// leadsToBlocked reports whether a CNAME of the answer points at a blocked name: trackers hide behind names of the site.
+// leadsToBlocked reports whether a CNAME of the answer points at a blocked name: trackers hide behind names of the site. An
+// answer with more CNAMEs than any honest chain has counts as one, whatever the forwarder let through.
 func (l *Blocklist) leadsToBlocked(m *dns.Msg) bool {
+	n := 0
 	for _, rr := range m.Answer {
 		if c, ok := rr.(*dns.CNAME); ok {
+			if n++; n > maxListCNAMEs {
+				return true
+			}
 			if blocked, _ := l.find(c.Target); blocked {
 				return true
 			}

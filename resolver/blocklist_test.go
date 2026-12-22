@@ -167,6 +167,21 @@ func TestBlockingAndCache(t *testing.T) {
 	}
 }
 
+func TestTooManyCNAMEs(t *testing.T) {
+	l := listOf(t, "ads.example")
+	m := new(dns.Msg)
+	for range maxListCNAMEs {
+		m.Answer = append(m.Answer, &dns.CNAME{Target: "www.example."})
+	}
+	if l.leadsToBlocked(m) {
+		t.Error("a long chain is taken for a blocked one")
+	}
+	m.Answer = append(m.Answer, &dns.CNAME{Target: "www.example."})
+	if !l.leadsToBlocked(m) {
+		t.Errorf("%d CNAMEs are looked up", len(m.Answer))
+	}
+}
+
 func TestBlockingOverUDPTruncates(t *testing.T) {
 	addr := server(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		m := new(dns.Msg)
