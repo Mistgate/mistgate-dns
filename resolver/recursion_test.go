@@ -2,9 +2,12 @@ package resolver
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"runtime"
 	"strings"
@@ -2025,6 +2028,170 @@ func TestForgedUDPAnswers(t *testing.T) {
 		if m := resolve(t, New(opts), "blocked.", dns.TypeA); m.Rcode != dns.RcodeServerFailure {
 			t.Errorf("%s, TCP cut and no fallback: %v", name, m)
 		}
+	}
+}
+
+func TestSecondOpinion(t *testing.T) {
+	setFastTimeouts(t)
+	for _, tc := range []struct {
+		name                            string
+		rootCode, dohCode               int
+		qtype                           uint16
+		rootSOA, dohSOA, address, plain bool
+		wantCode, wantAsked             int
+		wantForged                      uint64
+	}{
+		{"address", dns.RcodeNameError, dns.RcodeSuccess, dns.TypeA, false, false, true, false, dns.RcodeSuccess, 1, 1},
+		{"nodata", dns.RcodeNameError, dns.RcodeSuccess, dns.TypeAAAA, false, true, false, false, dns.RcodeSuccess, 1, 1},
+		{"nodata without soa", dns.RcodeNameError, dns.RcodeSuccess, dns.TypeAAAA, false, false, false, false, dns.RcodeNameError, 1, 0},
+		{"cached nxdomain", dns.RcodeNameError, dns.RcodeNameError, dns.TypeA, false, true, false, false, dns.RcodeNameError, 1, 0},
+		{"plain", dns.RcodeNameError, dns.RcodeSuccess, dns.TypeA, false, false, true, true, dns.RcodeNameError, 0, 0},
+		{"root soa", dns.RcodeNameError, dns.RcodeSuccess, dns.TypeA, true, false, true, false, dns.RcodeNameError, 0, 0},
+		{"root nodata", dns.RcodeSuccess, dns.RcodeSuccess, dns.TypeAAAA, false, false, true, false, dns.RcodeSuccess, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newLab(t)
+			root := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+				m := new(dns.Msg)
+				m.SetRcode(q, tc.rootCode)
+				m.Authoritative = true
+				if tc.rootSOA {
+					m.Ns = []dns.RR{newZone(".").soa(60)}
+				}
+				w.WriteMsg(m)
+			}))
+			var asked atomic.Int32
+			reply := func(q *dns.Msg) *dns.Msg {
+				asked.Add(1)
+				m := new(dns.Msg)
+				m.SetRcode(q, tc.dohCode)
+				if tc.dohSOA {
+					m.Ns = []dns.RR{newZone(".").soa(60)}
+				}
+				if tc.address {
+					m.Answer = answer(q, 60).Answer
+				}
+				return m
+			}
+			opts := l.options(root)
+			if tc.plain {
+				opts.Fallback = []string{l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(reply(q)) }))}
+			} else {
+				c, pool := cert(t)
+				web := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					b, _ := io.ReadAll(req.Body)
+					q := new(dns.Msg)
+					if q.Unpack(b) == nil {
+						w.Write(pack(reply(q)))
+					}
+				}))
+				web.TLS = &tls.Config{Certificates: []tls.Certificate{c}}
+				web.StartTLS()
+				defer web.Close()
+				opts.Fallback, opts.RootCAs = []string{web.URL + "/dns-query"}, pool
+			}
+			r := New(opts)
+			m := resolve(t, r, "blocked.", tc.qtype)
+			if m.Rcode != tc.wantCode || hasA(m, "blocked.", "192.0.2.1") != (tc.address && tc.wantForged == 1) {
+				t.Errorf("answer: %v", m)
+			}
+			if tc.name == "cached nxdomain" {
+				resolve(t, r, "blocked.", tc.qtype)
+			}
+			if s := r.Stats(); s.Forged != tc.wantForged || s.Fallbacks != 0 {
+				t.Errorf("counters: %+v", s)
+			}
+			if n := asked.Load(); n != int32(tc.wantAsked) {
+				t.Errorf("asked %d times", n)
+			}
+		})
+	}
+}
+
+// The second server is asked when the first fails or says no more than recursion did. It is reached over TLS, on port 853.
+func TestSecondOpinionOfTheSecondServer(t *testing.T) {
+	setFastTimeouts(t)
+	c, pool := cert(t)
+	for name, first := range map[string]int{"NXDOMAIN without SOA": dns.RcodeNameError, "SERVFAIL": dns.RcodeServerFailure} {
+		l := newLab(t)
+		serve := func(h dns.HandlerFunc) string {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := &dns.Server{Listener: tls.NewListener(lis, &tls.Config{Certificates: []tls.Certificate{c}}), Net: "tcp-tls", Handler: h}
+			go s.ActivateAndServe()
+			t.Cleanup(func() { s.Shutdown() })
+			return lis.Addr().String()
+		}
+		dot := serve(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(answer(q, 60)) })
+		web := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			b, _ := io.ReadAll(req.Body)
+			q, m := new(dns.Msg), new(dns.Msg)
+			if q.Unpack(b) == nil {
+				w.Write(pack(m.SetRcode(q, first)))
+			}
+		}))
+		web.TLS = &tls.Config{Certificates: []tls.Certificate{c}}
+		web.StartTLS()
+		t.Cleanup(web.Close)
+		opts := l.options(l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+			m := new(dns.Msg)
+			m.SetRcode(q, dns.RcodeNameError)
+			m.Authoritative = true
+			w.WriteMsg(m)
+		})))
+		opts.Fallback, opts.RootCAs = []string{web.URL + "/dns-query", "127.0.0.1:853"}, pool
+		opts.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == "127.0.0.1:853" {
+				addr = dot
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		}
+		r := New(opts)
+		if m := resolve(t, r, "blocked.", dns.TypeA); !hasA(m, "blocked.", "192.0.2.1") || r.Stats().Forged != 1 {
+			t.Errorf("%s from the first server: %v, %+v", name, m, r.Stats())
+		}
+	}
+}
+
+func TestSecondOpinionDead(t *testing.T) {
+	setFastTimeouts(t)
+	l := newLab(t)
+	root := l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetRcode(q, dns.RcodeNameError)
+		m.Authoritative = true
+		w.WriteMsg(m)
+	}))
+	var asked atomic.Int32
+	c, pool := cert(t)
+	web := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		asked.Add(1)
+		http.Error(w, "unavailable", http.StatusInternalServerError)
+	}))
+	web.TLS = &tls.Config{Certificates: []tls.Certificate{c}}
+	web.StartTLS()
+	defer web.Close()
+	opts := l.options(root)
+	opts.Fallback, opts.RootCAs = []string{web.URL + "/dns-query"}, pool
+	r := New(opts)
+	if m := resolve(t, r, "blocked.", dns.TypeA); m.Rcode != dns.RcodeNameError {
+		t.Fatal(m)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for !r.isDead(opts.Fallback[0]) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !r.isDead(opts.Fallback[0]) {
+		t.Fatal("server was not marked dead")
+	}
+	n := asked.Load()
+	if m := resolve(t, r, "another.", dns.TypeA); m.Rcode != dns.RcodeNameError {
+		t.Fatal(m)
+	}
+	if asked.Load() != n {
+		t.Error("dead server was asked again")
 	}
 }
 

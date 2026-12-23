@@ -53,7 +53,8 @@ Bu, güveni ortadan kaldırmaz, yalnızca başka yere taşır. Kimin hâlâ neyi
 
 - özyineleme başarısız olursa ya da 1,5 saniyede yanıt vermezse;
 - [devre kesici](#bir-şeyler-bozulduğunda) özyinelemeyi bir dakikalığına kapatmışsa;
-- özyineleme `NoRecursion` ile kapatılmışsa.
+- özyineleme `NoRecursion` ile kapatılmışsa;
+- özyineleme TCP üzerinden de SOA kaydı olmadan "böyle bir ad yok" yanıtıyla biterse: araya sokulan engelleme yanıtları böyledir. Bu durumda yalnızca HTTPS veya TLS üzerinden erişilen sunuculara sorulur.
 
 `Upstreams` ayarlıysa özyineleme hiç yoktur: yerinde yanıtlanmayan her sorgu o sunuculara gider.
 
@@ -84,6 +85,7 @@ flowchart TD
 
 Engelleme listesi adımı yalnızca çağıran taraf bir liste verdiğinde vardır. Şemada şunlar yok:
 
+- Şüpheli bir "böyle bir ad yok" yanıtı için **ikinci görüş**; bkz. [Sahte yanıtlara karşı koruma](#sahte-yanıtlara-karşı-koruma).
 - **`Upstreams`:** ayarlıysa o sunucular, "Önbellekte var mı?" ile "Önbelleğe yazılır" arasındaki her şeyin yerini alır.
 - **Devre kesici ve `NoRecursion`:** bunlarla özyineleme atlanır.
 - **1,8 saniye:** bu süreden sonra, yenisi beklenmeden süresi dolmuş yanıt verilir.
@@ -102,11 +104,12 @@ Engelleme listesi adımı yalnızca çağıran taraf bir liste verdiğinde vard�
 
 - **Tahmin etmesi zor** ([RFC 5452](https://www.rfc-editor.org/rfc/rfc5452)): kök ya da bölge sunucusuna giden her sorgu için rastgele bir kimlik ve yeni bir soket kullanılır; addaki harfler de rastgele büyük ya da küçük yazılır (0x20) ve yanıtın bunu aynen tekrarlaması gerekir. Bunu TCP üzerinden de tekrarlamayan sunucuya bir saat boyunca rastgele büyük-küçük harf kullanılmadan sorulur.
 - **TCP üzerinden yeniden sorulur:** büyük-küçük harfleri yanlış olan, yetkili yanıt (authoritative) bayrağı taşımayan ya da SOA kaydı olmadan "böyle bir ad yok" veya "böyle bir kayıt yok" diyen UDP yanıtları için. Sonuncusu, araya sokulan engelleme yanıtlarında yaygındır. Yerine TCP yanıtı kullanılır; TCP yanıtı yoksa UDP yanıtı atılır.
+- **İkinci görüş:** özyineleme hâlâ SOA kaydı olmadan "böyle bir ad yok" diyorsa `Fallback` içindeki HTTPS veya TLS üzerinden erişilen sunuculara sorulur ve yanıtları kullanılır. Hiçbiri yanıt vermezse "böyle bir ad yok" yanıtı kalır.
 - **Yalnızca sunucunun sorumlu olduğu şeyler:** bölgesinin dışındaki kayıtlar, ad sunucularının adresleri dahil, yok sayılır.
 - **Özel ağlardaki ad sunucuları kabul edilmez:** bir bölge, düğümü özel, geri döngü ve diğer özel amaçlı adreslere yönlendiremez.
 - **Yedek sunucular için de:** birinden gelen SOA'sız bir "böyle bir ad yok" yanıtı yalnızca başka hiçbiri daha iyisini bilmiyorsa geçerlidir.
 
-**Bu denetimler yalnızca kör tahminleri ve kaba sahtecilikleri yakalar.** Yol üzerinde olup sorguyu gören biri, hepsinden geçen sahte bir UDP yanıtı ya da kendi ad sunucularına bir yönlendirme (referral) üretebilir. TCP bağlantılarını değiştirebilen biri TCP denetiminden de geçer. Özyineleme bunu ancak DNSSEC ile, o da imzalı bölgeler için yakalayabilirdi; DNSSEC ise [doğrulanmıyor](#neler-yapmaz). HTTPS ya da TLS üzerinden erişilen bir yedek sunucu, özyinelemeyi denetlemek için değil, yalnızca onun yerine kullanılır.
+**Bu denetimler yalnızca kör tahminleri ve kaba sahtecilikleri yakalar.** Yol üzerinde olup sorguyu gören biri, hepsinden geçen sahte bir UDP yanıtı ya da kendi ad sunucularına bir yönlendirme (referral) üretebilir. TCP bağlantılarını değiştirebilen biri TCP denetiminden de geçer. Özyineleme bunu ancak DNSSEC ile, o da imzalı bölgeler için yakalayabilirdi; DNSSEC ise [doğrulanmıyor](#neler-yapmaz). HTTPS veya TLS üzerinden erişilen bir yedek sunucu yalnızca şüpheli bir "böyle bir ad yok" yanıtını denetler, adresleri asla denetlemez.
 
 ### Önbellek
 
@@ -144,7 +147,7 @@ ads.example.com
 ### Bir şeyler bozulduğunda
 
 - **Devre kesici:** 30 saniyede en az 20 aramanın yarısından fazlası başarısız olursa çözümleyici `com` altında rastgele bir adı kendisi arar. O da başarısız olursa özyineleme bir dakika atlanır ve yedek sunucular yanıt verir. Böylece bozuk adlar soran tek bir istemci özyinelemeyi herkes için kapatamaz. Yedek sunucu yoksa devre kesici hiçbir şeyi değiştirmez.
-- **Ölü sunuculara en son sorulur.** Sizin ayarladığınız ve bir sorguda başarısız olan sunucu, kütüphanenin kendi sorusuyla arka planda denetlenir; böylece hiçbir istemci onu ölü gösteremez. Ölü olduğu sürece 30 saniye sonra yeniden denetlenir.
+- **Ölü sunuculara en son sorulur,** ikinci görüş için ise hiç sorulmaz. Sizin ayarladığınız ve bir sorguda başarısız olan sunucu, kütüphanenin kendi sorusuyla arka planda denetlenir; böylece hiçbir istemci onu ölü gösteremez. Ölü olduğu sürece 30 saniye sonra yeniden denetlenir.
 - **Ayarladığınız bir sunucuya erişim yöntemleri:** DNS over HTTPS ([RFC 8484](https://www.rfc-editor.org/rfc/rfc8484)), DNS over TLS ([RFC 7858](https://www.rfc-editor.org/rfc/rfc7858)) ya da düz DNS: önce TCP, TCP çalışmazsa UDP.
 - **Öz denetim:** `Check`, önbelleği atlayarak `com` altında rastgele bir ad arar. Herhangi birinin yanıt verip vermediğini, bunun ne kadar sürdüğünü ve özyinelemenin yerini yedek sunucuya bırakmak zorunda kalıp kalmadığını söyler.
 
@@ -219,7 +222,7 @@ Bilmekte fayda var:
 | Alan | Varsayılan | Nedir |
 |---|---|---|
 | `CacheBytes` | `0`: önbellek yok | Önbelleğin kullanabileceği bellek |
-| `Fallback` | yok: başarısız özyineleme başarısız sorgudur | Özyineleme çalışmadığında sırayla kullanılan sunucular |
+| `Fallback` | yok: başarısız özyineleme başarısız sorgudur | Özyineleme çalışmadığında sırayla kullanılan sunucular. HTTPS veya TLS üzerinden erişilenler şüpheli "böyle bir ad yok" yanıtını da denetler |
 | `Upstreams` | yok: özyineleme | Özyineleme yerine her sorguyu alan sunucular, sırayla. Bu durumda `Fallback` kullanılmaz |
 | `NoRecursion` | `false` | Kök sunuculara hiç sorulmaz. `Upstreams` yoksa her sorgu `Fallback` sunucularına gider |
 | `IPv6` | `false` | Kök ve bölge sunucularına IPv6 üzerinden de sorulur. AAAA kayıtları her iki durumda da yanıtlanır |
@@ -252,8 +255,9 @@ Bilmekte fayda var:
 | `Refused` | İstemci çok sık sorduğu için reddedilenler |
 | `Busy` | İstemcinin çok fazla sorgusu beklemede olduğu için aranmayanlar. `SERVFAIL` ya da `StaleServed` içinde de sayılır |
 | `Blocked` | Engelleme listesi yüzünden değiştirilen yanıtlar |
+| `Forged` | Özyinelemenin SOA kaydı olmadan "böyle bir ad yok" dediği ve HTTPS veya TLS üzerinden erişilen bir sunucunun adı bildiği aramalar |
 | `Recursions` | Kökten ya da bilinen bir bölgeden başlayan aramalar, arka plandaki yenilemeler dahil |
-| `Fallbacks` | `Fallback` sunucularına devredilen aramalar, `NoRecursion` ile devredilenler dahil |
+| `Fallbacks` | `Fallback` sunucularına devredilen aramalar, `NoRecursion` ile devredilenler dahil. İkinci görüş sayılmaz |
 | `UpstreamErrors` | `Upstreams` içindeki sunucuların hataları. `Fallback` içindekilerin hataları sayılmaz |
 | `BreakerTrips` | Devre kesicinin kaç kez devreye girdiği |
 | `Panics` | Kodda yakalanan hatalar. 0 olmalı |
