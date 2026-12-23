@@ -2035,7 +2035,8 @@ func TestSecondOpinion(t *testing.T) {
 	setFastTimeouts(t)
 	for _, tc := range []struct {
 		name                            string
-		rootCode, dohCode, qtype        int
+		rootCode, dohCode               int
+		qtype                           uint16
 		rootSOA, dohSOA, address, plain bool
 		wantCode, wantAsked             int
 		wantForged                      uint64
@@ -2089,12 +2090,12 @@ func TestSecondOpinion(t *testing.T) {
 				opts.Fallback, opts.RootCAs = []string{web.URL + "/dns-query"}, pool
 			}
 			r := New(opts)
-			m := resolve(t, r, "blocked.", uint16(tc.qtype))
+			m := resolve(t, r, "blocked.", tc.qtype)
 			if m.Rcode != tc.wantCode || hasA(m, "blocked.", "192.0.2.1") != (tc.address && tc.wantForged == 1) {
 				t.Errorf("answer: %v", m)
 			}
 			if tc.name == "cached nxdomain" {
-				resolve(t, r, "blocked.", uint16(tc.qtype))
+				resolve(t, r, "blocked.", tc.qtype)
 			}
 			if s := r.Stats(); s.Forged != tc.wantForged || s.Fallbacks != 0 {
 				t.Errorf("counters: %+v", s)
