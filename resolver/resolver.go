@@ -938,7 +938,7 @@ const opinionTimeout = 2500 * time.Millisecond
 
 // secondOpinion checks a "no such name" without SOA, the m of recursion. "No such record" without SOA is not checked: honest
 // servers say it often. Only encrypted servers are asked, a plain answer can be forged on the same path as recursion, and
-// dead ones are left out. As in fallback, a negative answer without SOA counts only when no other server knows better.
+// dead ones are left out. A negative answer without SOA from them proves no more than m does: the next one is asked.
 func (r *Resolver) secondOpinion(ctx context.Context, q, m *dns.Msg) *dns.Msg {
 	ctx, cancel := context.WithTimeout(ctx, opinionTimeout)
 	defer cancel()
@@ -956,7 +956,6 @@ func (r *Resolver) secondOpinion(ctx context.Context, q, m *dns.Msg) *dns.Msg {
 			continue
 		}
 		if suspiciousNegative(f) {
-			m = f
 			continue
 		}
 		if f.Rcode == dns.RcodeSuccess {

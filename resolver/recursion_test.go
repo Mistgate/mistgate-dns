@@ -2043,6 +2043,7 @@ func TestSecondOpinion(t *testing.T) {
 	}{
 		{"address", dns.RcodeNameError, dns.RcodeSuccess, dns.TypeA, false, false, true, false, dns.RcodeSuccess, 1, 1},
 		{"nodata", dns.RcodeNameError, dns.RcodeSuccess, dns.TypeAAAA, false, true, false, false, dns.RcodeSuccess, 1, 1},
+		{"nodata without soa", dns.RcodeNameError, dns.RcodeSuccess, dns.TypeAAAA, false, false, false, false, dns.RcodeNameError, 1, 0},
 		{"cached nxdomain", dns.RcodeNameError, dns.RcodeNameError, dns.TypeA, false, true, false, false, dns.RcodeNameError, 1, 0},
 		{"plain", dns.RcodeNameError, dns.RcodeSuccess, dns.TypeA, false, false, true, true, dns.RcodeNameError, 0, 0},
 		{"root soa", dns.RcodeNameError, dns.RcodeSuccess, dns.TypeA, true, false, true, false, dns.RcodeNameError, 0, 0},
