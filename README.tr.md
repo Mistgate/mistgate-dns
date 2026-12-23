@@ -147,7 +147,7 @@ ads.example.com
 ### Bir şeyler bozulduğunda
 
 - **Devre kesici:** 30 saniyede en az 20 aramanın yarısından fazlası başarısız olursa çözümleyici `com` altında rastgele bir adı kendisi arar. O da başarısız olursa özyineleme bir dakika atlanır ve yedek sunucular yanıt verir. Böylece bozuk adlar soran tek bir istemci özyinelemeyi herkes için kapatamaz. Yedek sunucu yoksa devre kesici hiçbir şeyi değiştirmez.
-- **Ölü sunuculara en son sorulur.** Sizin ayarladığınız ve bir sorguda başarısız olan sunucu, kütüphanenin kendi sorusuyla arka planda denetlenir; böylece hiçbir istemci onu ölü gösteremez. Ölü olduğu sürece 30 saniye sonra yeniden denetlenir.
+- **Ölü sunuculara en son sorulur,** ikinci görüş için ise hiç sorulmaz. Sizin ayarladığınız ve bir sorguda başarısız olan sunucu, kütüphanenin kendi sorusuyla arka planda denetlenir; böylece hiçbir istemci onu ölü gösteremez. Ölü olduğu sürece 30 saniye sonra yeniden denetlenir.
 - **Ayarladığınız bir sunucuya erişim yöntemleri:** DNS over HTTPS ([RFC 8484](https://www.rfc-editor.org/rfc/rfc8484)), DNS over TLS ([RFC 7858](https://www.rfc-editor.org/rfc/rfc7858)) ya da düz DNS: önce TCP, TCP çalışmazsa UDP.
 - **Öz denetim:** `Check`, önbelleği atlayarak `com` altında rastgele bir ad arar. Herhangi birinin yanıt verip vermediğini, bunun ne kadar sürdüğünü ve özyinelemenin yerini yedek sunucuya bırakmak zorunda kalıp kalmadığını söyler.
 
@@ -257,7 +257,7 @@ Bilmekte fayda var:
 | `Blocked` | Engelleme listesi yüzünden değiştirilen yanıtlar |
 | `Forged` | Özyinelemenin SOA kaydı olmadan "böyle bir ad yok" dediği ve HTTPS veya TLS üzerinden erişilen bir sunucunun adı bildiği aramalar |
 | `Recursions` | Kökten ya da bilinen bir bölgeden başlayan aramalar, arka plandaki yenilemeler dahil |
-| `Fallbacks` | `Fallback` sunucularına devredilen aramalar, `NoRecursion` ile devredilenler dahil |
+| `Fallbacks` | `Fallback` sunucularına devredilen aramalar, `NoRecursion` ile devredilenler dahil. İkinci görüş sayılmaz |
 | `UpstreamErrors` | `Upstreams` içindeki sunucuların hataları. `Fallback` içindekilerin hataları sayılmaz |
 | `BreakerTrips` | Devre kesicinin kaç kez devreye girdiği |
 | `Panics` | Kodda yakalanan hatalar. 0 olmalı |

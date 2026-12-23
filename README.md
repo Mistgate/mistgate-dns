@@ -147,7 +147,7 @@ A client is whatever name the caller passes; in Mistgate it is a person, with Am
 ### When something breaks
 
 - **Circuit breaker:** when more than half of at least 20 lookups in 30 seconds have failed, the resolver looks up a random name under `com` itself. If that fails too, recursion is skipped for a minute and the fallback servers answer. So one client asking for broken names does not switch it off for everyone. Without fallback servers it changes nothing.
-- **Dead servers are asked last.** A server you set that failed a query is checked in the background with a question of the library's own, so no client can make it look dead. While it is dead, it is checked again after 30 seconds.
+- **Dead servers are asked last,** and not at all for a second opinion. A server you set that failed a query is checked in the background with a question of the library's own, so no client can make it look dead. While it is dead, it is checked again after 30 seconds.
 - **Transports to a server you set:** DNS over HTTPS ([RFC 8484](https://www.rfc-editor.org/rfc/rfc8484)), DNS over TLS ([RFC 7858](https://www.rfc-editor.org/rfc/rfc7858)), or plain DNS: TCP first, UDP when TCP does not work.
 - **Self check:** `Check` looks up a random name under `com`, past the cache. It says whether anybody answered, how long it took and whether recursion had to give way to a fallback server.
 
@@ -257,7 +257,7 @@ A server in `Fallback` and `Upstreams` is an IP address, never a name. `New` doe
 | `Blocked` | Answers replaced because of a block list |
 | `Forged` | Lookups where recursion said "no such name" without an SOA record and a server over HTTPS or TLS knew the name |
 | `Recursions` | Lookups that started at the root or a known zone, renewals in the background included |
-| `Fallbacks` | Lookups handed to `Fallback`, those with `NoRecursion` included |
+| `Fallbacks` | Lookups handed to `Fallback`, those with `NoRecursion` included. A second opinion is not counted |
 | `UpstreamErrors` | Failures of servers in `Upstreams`. Those in `Fallback` are not counted |
 | `BreakerTrips` | How often the circuit breaker switched on |
 | `Panics` | Errors in the code that were caught. Should be 0 |

@@ -932,9 +932,16 @@ func randomQuestion() *dns.Msg {
 	return q
 }
 
-// secondOpinion checks a no-such-name answer without SOA. NODATA without SOA is common from honest servers and is not
-// cached. Only encrypted servers are asked: a plain answer can be forged on the same path as recursion.
+// opinionTimeout bounds all servers asked for a second opinion together: an honest zone may leave out the SOA too, and its
+// "no such name" is not cached.
+const opinionTimeout = 2500 * time.Millisecond
+
+// secondOpinion checks a "no such name" without SOA, the m of recursion. "No such record" without SOA is not checked: honest
+// servers say it often. Only encrypted servers are asked, a plain answer can be forged on the same path as recursion, and
+// dead ones are left out. As in fallback, a negative answer without SOA counts only when no other server knows better.
 func (r *Resolver) secondOpinion(ctx context.Context, q, m *dns.Msg) *dns.Msg {
+	ctx, cancel := context.WithTimeout(ctx, opinionTimeout)
+	defer cancel()
 	var candidates []string
 	for _, up := range r.opts.Fallback {
 		_, port, err := net.SplitHostPort(up)
@@ -946,6 +953,10 @@ func (r *Resolver) secondOpinion(ctx context.Context, q, m *dns.Msg) *dns.Msg {
 		f, err := r.forwardWithin(ctx, len(candidates)-i, up, q)
 		if !usable(f, err) {
 			r.check(up)
+			continue
+		}
+		if suspiciousNegative(f) {
+			m = f
 			continue
 		}
 		if f.Rcode == dns.RcodeSuccess {

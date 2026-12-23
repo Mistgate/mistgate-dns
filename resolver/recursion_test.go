@@ -2107,6 +2107,53 @@ func TestSecondOpinion(t *testing.T) {
 	}
 }
 
+// The second server is asked when the first fails or says no more than recursion did. It is reached over TLS, on port 853.
+func TestSecondOpinionOfTheSecondServer(t *testing.T) {
+	setFastTimeouts(t)
+	c, pool := cert(t)
+	for name, first := range map[string]int{"NXDOMAIN without SOA": dns.RcodeNameError, "SERVFAIL": dns.RcodeServerFailure} {
+		l := newLab(t)
+		serve := func(h dns.HandlerFunc) string {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := &dns.Server{Listener: tls.NewListener(lis, &tls.Config{Certificates: []tls.Certificate{c}}), Net: "tcp-tls", Handler: h}
+			go s.ActivateAndServe()
+			t.Cleanup(func() { s.Shutdown() })
+			return lis.Addr().String()
+		}
+		dot := serve(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(answer(q, 60)) })
+		web := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			b, _ := io.ReadAll(req.Body)
+			q, m := new(dns.Msg), new(dns.Msg)
+			if q.Unpack(b) == nil {
+				w.Write(pack(m.SetRcode(q, first)))
+			}
+		}))
+		web.TLS = &tls.Config{Certificates: []tls.Certificate{c}}
+		web.StartTLS()
+		t.Cleanup(web.Close)
+		opts := l.options(l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+			m := new(dns.Msg)
+			m.SetRcode(q, dns.RcodeNameError)
+			m.Authoritative = true
+			w.WriteMsg(m)
+		})))
+		opts.Fallback, opts.RootCAs = []string{web.URL + "/dns-query", "127.0.0.1:853"}, pool
+		opts.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == "127.0.0.1:853" {
+				addr = dot
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		}
+		r := New(opts)
+		if m := resolve(t, r, "blocked.", dns.TypeA); !hasA(m, "blocked.", "192.0.2.1") || r.Stats().Forged != 1 {
+			t.Errorf("%s from the first server: %v, %+v", name, m, r.Stats())
+		}
+	}
+}
+
 func TestSecondOpinionDead(t *testing.T) {
 	setFastTimeouts(t)
 	l := newLab(t)
@@ -2131,7 +2178,7 @@ func TestSecondOpinionDead(t *testing.T) {
 	if m := resolve(t, r, "blocked.", dns.TypeA); m.Rcode != dns.RcodeNameError {
 		t.Fatal(m)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for !r.isDead(opts.Fallback[0]) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
