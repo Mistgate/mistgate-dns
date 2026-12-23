@@ -53,7 +53,8 @@ That moves trust, it does not remove it. This is who still sees what:
 
 - recursion fails, or gives no answer in 1.5 seconds;
 - the [circuit breaker](#when-something-breaks) has switched recursion off for a minute;
-- recursion is switched off with `NoRecursion`.
+- recursion is switched off with `NoRecursion`;
+- recursion ends with "no such name" without an SOA record, over TCP as well: injected blocking answers look like that. Only servers over HTTPS or TLS are asked then.
 
 With `Upstreams` set there is no recursion at all: those servers get every query that is not answered locally.
 
@@ -84,6 +85,7 @@ flowchart TD
 
 The block list step is there only when the caller passes a list. The diagram leaves out:
 
+- **The second opinion** on a suspicious "no such name", see [Protection against forged answers](#protection-against-forged-answers).
 - **`Upstreams`:** with them set, those servers take the place of everything between "In the cache?" and "Stored in the cache".
 - **The circuit breaker and `NoRecursion`:** they skip recursion.
 - **The 1.8 seconds** after which an expired answer is given without waiting for a new one.
@@ -102,11 +104,12 @@ The block list step is there only when the caller passes a list. The diagram lea
 
 - **Hard to guess** ([RFC 5452](https://www.rfc-editor.org/rfc/rfc5452)): a random ID and a new socket for every query to a root or zone server, and random upper and lower case in the name (0x20), which the answer has to repeat. A server that does not repeat it over TCP either is asked without it for an hour.
 - **Asked again over TCP:** a UDP answer in the wrong case, without the authoritative flag, or saying "no such name" or "no such record" without an SOA record. The last kind is common among injected blocking answers. The TCP answer is used instead; if there is none, the UDP answer is thrown away.
+- **A second opinion:** if recursion still ends with "no such name" without an SOA record, the servers in `Fallback` that are reached over HTTPS or TLS are asked, and their answer is used. If none of them answers, "no such name" stands.
 - **Only what a server is responsible for:** records outside its zone are ignored, addresses of name servers included.
 - **No name servers in private networks:** a zone cannot point the node at private, loopback and other special addresses.
 - **Fallback servers too:** a "no such name" without SOA from one of them counts only when no other knows better.
 
-**These checks catch blind guesses and crude forgeries only.** Someone on the way who sees the query can forge a UDP answer that passes all of them, or a referral to name servers of their own. Someone who can change TCP connections passes the TCP check too. Recursion could catch that only with DNSSEC, for signed zones, and it is [not validated](#what-it-does-not-do). A fallback server over HTTPS or TLS is not used to check recursion, only instead of it.
+**These checks catch blind guesses and crude forgeries only.** Someone on the way who sees the query can forge a UDP answer that passes all of them, or a referral to name servers of their own. Someone who can change TCP connections passes the TCP check too. Recursion could catch that only with DNSSEC, for signed zones, and it is [not validated](#what-it-does-not-do). A fallback server over HTTPS or TLS checks only a suspicious "no such name", never an address.
 
 ### Cache
 
@@ -219,7 +222,7 @@ Good to know:
 | Field | Default | What it is |
 |---|---|---|
 | `CacheBytes` | `0`: no cache | The memory the cache may take |
-| `Fallback` | none: a failed recursion is a failed query | Servers for when recursion does not work, in order |
+| `Fallback` | none: a failed recursion is a failed query | Servers for when recursion does not work, in order. Those over HTTPS or TLS also check a suspicious "no such name" |
 | `Upstreams` | none: recursion | Servers that get every query instead of recursion, in order. `Fallback` is not used then |
 | `NoRecursion` | `false` | Never ask the root servers. Without `Upstreams` every query goes to `Fallback` |
 | `IPv6` | `false` | Also ask root and zone servers over IPv6. AAAA records are answered either way |
@@ -252,6 +255,7 @@ A server in `Fallback` and `Upstreams` is an IP address, never a name. `New` doe
 | `Refused` | Refused because the client asks too often |
 | `Busy` | Not looked up because too many queries of the client were waiting. Also counted in `SERVFAIL` or `StaleServed` |
 | `Blocked` | Answers replaced because of a block list |
+| `Forged` | Lookups where recursion said "no such name" without an SOA record and a server over HTTPS or TLS knew the name |
 | `Recursions` | Lookups that started at the root or a known zone, renewals in the background included |
 | `Fallbacks` | Lookups handed to `Fallback`, those with `NoRecursion` included |
 | `UpstreamErrors` | Failures of servers in `Upstreams`. Those in `Fallback` are not counted |

@@ -42,9 +42,10 @@ type Counters struct {
 	Queries, Hits, StaleServed, NXDOMAIN, SERVFAIL, Refused, UpstreamErrors, Panics, Recursions, Fallbacks, BreakerTrips uint64
 	Busy                                                                                                                 uint64 // queries refused because their client had too many waiting; also in SERVFAIL or StaleServed
 	Blocked                                                                                                              uint64 // answers of ExchangeBlocking that a list replaced
+	Forged                                                                                                               uint64 // lookups where an encrypted fallback knew a name that recursion said did not exist without SOA
 }
 type counters struct {
-	queries, hits, stale, nxdomain, servfail, refused, upstreamErrors, panics, recursions, fallbacks, busy, blocked atomic.Uint64
+	queries, hits, stale, nxdomain, servfail, refused, upstreamErrors, panics, recursions, fallbacks, busy, blocked, forged atomic.Uint64
 }
 type entry struct {
 	servfail        bool
@@ -126,7 +127,7 @@ func New(opts Options) *Resolver {
 }
 func (r *Resolver) Stats() Counters {
 	s := &r.stats
-	return Counters{s.queries.Load(), s.hits.Load(), s.stale.Load(), s.nxdomain.Load(), s.servfail.Load(), s.refused.Load(), s.upstreamErrors.Load(), s.panics.Load(), s.recursions.Load(), s.fallbacks.Load(), r.rec.breaker.count(), s.busy.Load(), s.blocked.Load()}
+	return Counters{s.queries.Load(), s.hits.Load(), s.stale.Load(), s.nxdomain.Load(), s.servfail.Load(), s.refused.Load(), s.upstreamErrors.Load(), s.panics.Load(), s.recursions.Load(), s.fallbacks.Load(), r.rec.breaker.count(), s.busy.Load(), s.blocked.Load(), s.forged.Load()}
 }
 
 // allow applies the per-client token bucket. The agent's own lookups (client "") are not limited.
@@ -848,6 +849,9 @@ func (r *Resolver) recursive(ctx context.Context, q *dns.Msg) (*dns.Msg, error) 
 		go r.checkRecursion()
 	}
 	if ok {
+		if m.Rcode == dns.RcodeNameError && !hasSOA(m) {
+			return r.secondOpinion(ctx, q, m), nil
+		}
 		return m, nil
 	}
 	if len(r.opts.Fallback) == 0 {
@@ -926,6 +930,30 @@ func randomQuestion() *dns.Msg {
 	q := new(dns.Msg)
 	q.SetQuestion(fmt.Sprintf("%04x%04x%04x.com.", randomID(), randomID(), randomID()), dns.TypeNS)
 	return q
+}
+
+// secondOpinion checks a no-such-name answer without SOA. NODATA without SOA is common from honest servers and is not
+// cached. Only encrypted servers are asked: a plain answer can be forged on the same path as recursion.
+func (r *Resolver) secondOpinion(ctx context.Context, q, m *dns.Msg) *dns.Msg {
+	var candidates []string
+	for _, up := range r.opts.Fallback {
+		_, port, err := net.SplitHostPort(up)
+		if (strings.HasPrefix(up, "https://") || err == nil && port == "853") && !r.isDead(up) {
+			candidates = append(candidates, up)
+		}
+	}
+	for i, up := range candidates {
+		f, err := r.forwardWithin(ctx, len(candidates)-i, up, q)
+		if !usable(f, err) {
+			r.check(up)
+			continue
+		}
+		if f.Rcode == dns.RcodeSuccess {
+			r.stats.forged.Add(1)
+		}
+		return f
+	}
+	return m
 }
 
 // fallback sends the query to the configured forwarders in order. A negative answer without SOA is what a provider's
