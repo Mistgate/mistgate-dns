@@ -11,7 +11,7 @@
 <p>
 <a href="https://github.com/Mistgate/mistgate-dns/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Mistgate/mistgate-dns/actions/workflows/ci.yml/badge.svg?branch=main"></a>
 <a href="LICENSE"><img alt="مجوز: AGPL-3.0" src="https://img.shields.io/badge/licence-AGPL--3.0-b8acf2"></a>
-<a href="go.mod"><img alt="Go 1.25 یا جدیدتر" src="https://img.shields.io/badge/go-1.25%2B-00ADD8"></a>
+<a href="go.mod"><img alt="Go 1.26 یا جدیدتر" src="https://img.shields.io/badge/go-1.26%2B-00ADD8"></a>
 <a href="#وضعیت"><img alt="وضعیت: پیش از v1" src="https://img.shields.io/badge/status-before%20v1-f2c46b"></a>
 </p>
 
@@ -167,7 +167,7 @@ ads.example.com
 
 ## شروع سریع
 
-به Go 1.25 یا جدیدتر نیاز دارید.
+به Go 1.26 یا جدیدتر نیاز دارید.
 
 <div dir="ltr">
 
