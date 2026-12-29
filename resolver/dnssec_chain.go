@@ -18,9 +18,9 @@ import (
 // learnt; which servers answer and how fast it notes in a recursor of its own, so large signed answers that do not get
 // through make no server look dead to people.
 
-// releasedAt is when this code was released, 2026-12-30: a clock before it is wrong, and signature times mean nothing to
+// releasedAt is a time before this code was released, 2026-12-01: a clock before it is wrong, and signature times mean nothing to
 // it. Checking is not silently turned off: whoever is on the path can also set the clock.
-const releasedAt = 1798588800
+const releasedAt = 1796083200
 
 const (
 	maxChainQueries = 16 // DS and DNSKEY questions of one audit, within the 32 queries of any lookup
