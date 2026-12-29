@@ -329,7 +329,17 @@ func TestSOAOfNegativeAnswer(t *testing.T) {
 	sub := dns.Copy(soa[0]).(*dns.SOA)
 	sub.Hdr.Name = "sub.example."
 	wantProof(t, "of a name in the zone", ask(sub, z.key.sign(t, []dns.RR{sub})), secBogus)
+	// Without the SOA the proof holds, but it is not kept. With it, or for a referral, it is.
 	wantProof(t, "no SOA", ask(), secSecure)
+	wantProof(t, "no SOA, no name", z.noName("ml.example.", z.auth("b.example.", "example.")), secSecure)
+	for name, got := range map[string]verdict{"no data": ask(), "no name": z.noName("ml.example.", z.auth("b.example.", "example."))} {
+		if got.ttl != 0 {
+			t.Errorf("%s without SOA: ttl %d", name, got.ttl)
+		}
+	}
+	if with, cut := ask(soa...), z.delegation("b.example.", z.auth("b.example.")); with.ttl != 3600 || cut.ttl != 3600 {
+		t.Errorf("ttl %d with the SOA, %d of a referral", with.ttl, cut.ttl)
+	}
 
 	short := dns.Copy(soa[0]).(*dns.SOA)
 	short.Minttl = 30
@@ -338,7 +348,7 @@ func TestSOAOfNegativeAnswer(t *testing.T) {
 	}
 	brief := dns.Copy(nsec[0])
 	brief.Header().Ttl = 40
-	if got := z.noData("ns1.example.", dns.TypeMX, []dns.RR{brief, z.key.sign(t, []dns.RR{brief})}); got.ttl != 40 {
+	if got := z.noData("ns1.example.", dns.TypeMX, append(z.auth("SOA"), brief, z.key.sign(t, []dns.RR{brief}))); got.ttl != 40 {
 		t.Errorf("record TTL: ttl %d", got.ttl)
 	}
 	// A referral has no SOA to check.
@@ -487,10 +497,14 @@ func TestNSEC3Parameters(t *testing.T) {
 	v := check()
 	got := v.noName("example.", z.keys, auth, "nothing.example.")
 	wantProof(t, "51 iterations", got, secInsecure)
-	if v.hashed != 0 || v.left != maxSigChecks-1 || got.ttl != 3600 {
+	if v.hashed != 0 || v.left != maxSigChecks-1 || got.ttl != 0 { // no SOA
 		t.Errorf("%d hashes, %d checks left, ttl %d", v.hashed, v.left, got.ttl)
 	}
-	wantProof(t, "51 iterations, referral", z.delegation("c.example.", auth), secInsecure)
+	cut := z.delegation("c.example.", auth)
+	wantProof(t, "51 iterations, referral", cut, secInsecure)
+	if cut.ttl != 3600 {
+		t.Errorf("51 iterations, referral: ttl %d", cut.ttl)
+	}
 	forged := dns.Copy(z.auth("2t7b")[0]).(*dns.NSEC3)
 	forged.Iterations = 51
 	want(t, "51 iterations not signed", z.noData("ns1.example.", dns.TypeA, []dns.RR{forged, z.auth("2t7b")[1]}), secBogus,
