@@ -1091,7 +1091,7 @@ func TestAuditReasons(t *testing.T) {
 	b.fresh()
 	b.unchecked("www.sec.test", dns.TypeA, whyNoAnswer)
 	b.fresh()
-	ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond) // less than one silent server takes
 	defer cancel()
 	if got := b.r.audit(ctx, "www.sec.test", dns.TypeA); got.status != secUnchecked || got.why != whyTime {
 		t.Errorf("out of time: %+v", got)
