@@ -1891,7 +1891,7 @@ func TestDSIsAskedAtTheParent(t *testing.T) {
 	child, tld, root := l.reserve(), l.reserve(), l.reserve()
 	l.serveAt(child, newZone("example.zz.").a("www.example.zz.", "192.0.2.1", 60).add(ds("sub.example.zz.", 3)))
 	l.serveAt(tld, newZone("zz.").add(ds("example.zz.", 2)).delegate("example.zz.", 60, nsGlue{"ns.example.zz.", child}))
-	r := New(l.options(l.serveAt(root, newZone(".").add(ds("zz.", 1)).delegate("zz.", 60, nsGlue{"ns.zz.", tld}))))
+	r := New(l.options(l.serveAt(root, newZone(".").a(".", "192.0.2.9", 60).add(ds("zz.", 1)).delegate("zz.", 60, nsGlue{"ns.zz.", tld}))))
 	for _, warm := range []bool{false, true} {
 		if warm && !hasA(resolve(t, r, "www.example.zz", dns.TypeA), "www.example.zz", "192.0.2.1") {
 			t.Fatal("no address")
@@ -1910,8 +1910,30 @@ func TestDSIsAskedAtTheParent(t *testing.T) {
 	}
 	q := new(dns.Msg)
 	q.SetQuestion(".", dns.TypeDS) // the root has no parent
-	if m, err := r.recurse(context.Background(), q); err != nil || len(m.Answer) != 0 {
+	if m, err := r.recurse(context.Background(), q); err != nil || m.Rcode != dns.RcodeSuccess || len(m.Answer) != 0 || len(m.Ns) != 1 || m.Ns[0].Header().Name != "." {
 		t.Error(m, err)
+	}
+}
+
+// A parent that knows nothing of DS answers with a referral to the zone. The zone is not asked: what the referral carries
+// is the answer.
+func TestDSFromAReferral(t *testing.T) {
+	setFastTimeouts(t)
+	for _, signed := range []bool{true, false} {
+		l := newLab(t)
+		child, n := l.blackhole(l.reserve())
+		ip, _, _ := net.SplitHostPort(child)
+		tld := newZone("zz.").delegate("example.zz.", 60, nsGlue{"ns.example.zz.", ip})
+		if signed {
+			tld.children["example.zz."] = append(tld.children["example.zz."], &dns.DS{Hdr: dns.RR_Header{Name: "example.zz.", Rrtype: dns.TypeDS, Class: dns.ClassINET, Ttl: 60}, KeyTag: 2, Algorithm: 13, DigestType: 2, Digest: strings.Repeat("ab", 32)})
+		}
+		at := l.reserve()
+		l.serveAt(at, tld)
+		r := New(l.options(l.serve(newZone(".").delegate("zz.", 60, nsGlue{"ns.zz.", at}))))
+		m := resolve(t, r, "example.zz", dns.TypeDS)
+		if m.Rcode != dns.RcodeSuccess || countType(m, dns.TypeDS) != len(m.Answer) || (len(m.Answer) == 1) != signed || n.Load() != 0 {
+			t.Errorf("signed %v, zone asked %d times: %v", signed, n.Load(), m)
+		}
 	}
 }
 

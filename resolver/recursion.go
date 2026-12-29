@@ -301,6 +301,11 @@ func (w *walker) iterate(name string, qtype, qclass uint16, depth int) (*dns.Msg
 		default:
 			return nil, fmt.Errorf("upstream rcode %d", resp.Rcode)
 		}
+		ns, child := referral(resp, zone, name)
+		if qtype == dns.TypeDS && strings.EqualFold(child, dns.Fqdn(name)) {
+			// The parent sends us to the zone itself, whose servers do not know: the DS is here or nowhere.
+			resp.Answer, ns = append(resp.Answer, resp.Ns...), nil
+		}
 		if ans := authoritative(resp.Answer, name, zone, qtype); len(ans) > 0 {
 			return &dns.Msg{
 				MsgHdr: dns.MsgHdr{Response: true, Rcode: dns.RcodeSuccess},
@@ -308,7 +313,7 @@ func (w *walker) iterate(name string, qtype, qclass uint16, depth int) (*dns.Msg
 				Ns:     soaRecords(resp.Ns, zone, name),
 			}, nil
 		}
-		if ns, child := referral(resp, zone, name); len(ns) > 0 {
+		if len(ns) > 0 {
 			next, err := w.delegate(zone, child, ns, resp, depth)
 			if err != nil {
 				return nil, err
