@@ -307,7 +307,11 @@ func cert(t *testing.T) (tls.Certificate, *x509.CertPool) {
 }
 func TestEncrypted(t *testing.T) {
 	c, pool := cert(t)
-	h := dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(answer(q, 60)) })
+	h := dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := answer(q, 60)
+		m.AuthenticatedData = true
+		w.WriteMsg(m)
+	})
 	l, e := net.Listen("tcp", "127.0.0.1:0")
 	if e != nil {
 		t.Fatal(e)
@@ -319,7 +323,9 @@ func TestEncrypted(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, n, l.Addr().String())
 	}
 	r := New(Options{Upstreams: []string{"127.0.0.1:853"}, Dial: dial, RootCAs: pool})
-	if m := unpack(t, r.Exchange(context.Background(), testQuery(t, 1), "a")); len(m.Answer) != 1 {
+	q := unpack(t, testQuery(t, 1))
+	q.AuthenticatedData = true
+	if m := unpack(t, r.Exchange(context.Background(), pack(q), "a")); len(m.Answer) != 1 || !m.AuthenticatedData {
 		t.Fatal(m)
 	}
 	web := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {

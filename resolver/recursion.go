@@ -304,9 +304,9 @@ func (w *walker) iterate(name string, qtype, qclass uint16, depth int) (*dns.Msg
 		ns, child := referral(resp, zone, name)
 		if qtype == dns.TypeDS && strings.EqualFold(child, dns.Fqdn(name)) {
 			// The parent sends us to the zone itself, whose servers do not know. A DS may come along; its absence proves
-			// nothing, so that is no answer.
-			resp.Answer = append(resp.Answer, resp.Ns...)
-			if !hasQType(resp.Answer, name, qtype) {
+			// nothing without an SOA, so that is no answer.
+			resp.Answer, ns = append(resp.Answer, resp.Ns...), nil
+			if !hasQType(resp.Answer, name, qtype) && !hasSOA(resp) {
 				return nil, errors.New("the parent zone does not answer about DS")
 			}
 		}
