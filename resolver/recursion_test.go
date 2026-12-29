@@ -1880,6 +1880,99 @@ func evilReferral(n int, glue bool) *dns.Msg {
 	return m
 }
 
+// The DS of a zone is at its parent, also when the servers of the zone are known already; that of a name inside the zone is
+// not there.
+func TestDSIsAskedAtTheParent(t *testing.T) {
+	setFastTimeouts(t)
+	l := newLab(t)
+	ds := func(name string, tag uint16) dns.RR {
+		return &dns.DS{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeDS, Class: dns.ClassINET, Ttl: 60}, KeyTag: tag, Algorithm: 13, DigestType: 2, Digest: strings.Repeat("ab", 32)}
+	}
+	child, tld, root := l.reserve(), l.reserve(), l.reserve()
+	l.serveAt(child, newZone("example.zz.").a("www.example.zz.", "192.0.2.1", 60).add(ds("sub.example.zz.", 3)))
+	l.serveAt(tld, newZone("zz.").add(ds("example.zz.", 2)).delegate("example.zz.", 60, nsGlue{"ns.example.zz.", child}))
+	r := New(l.options(l.serveAt(root, newZone(".").a(".", "192.0.2.9", 60).add(ds("zz.", 1)).delegate("zz.", 60, nsGlue{"ns.zz.", tld}))))
+	for _, warm := range []bool{false, true} {
+		if warm && !hasA(resolve(t, r, "www.example.zz", dns.TypeA), "www.example.zz", "192.0.2.1") {
+			t.Fatal("no address")
+		}
+		for i, name := range []string{"zz.", "Example.zz.", "sub.example.zz."} {
+			q := new(dns.Msg)
+			q.SetQuestion(name, dns.TypeDS)
+			m, err := r.recurse(context.Background(), q)
+			if err != nil {
+				t.Fatal(warm, name, err)
+			}
+			if len(m.Answer) != 1 || m.Answer[0].(*dns.DS).KeyTag != uint16(i+1) {
+				t.Errorf("warm %v: DS of %s: %v", warm, name, m)
+			}
+		}
+	}
+	q := new(dns.Msg)
+	q.SetQuestion(".", dns.TypeDS) // the root has no parent
+	if m, err := r.recurse(context.Background(), q); err != nil || m.Rcode != dns.RcodeSuccess || len(m.Answer) != 0 || len(m.Ns) != 1 || m.Ns[0].Header().Name != "." {
+		t.Error(m, err)
+	}
+}
+
+// A parent that knows nothing of DS answers with a referral to the zone. The zone is not asked: the DS in the referral is
+// the answer, and without one there is no answer. That is not "no such record", which would say that the zone is unsigned.
+func TestDSFromAReferral(t *testing.T) {
+	setFastTimeouts(t)
+	for _, signed := range []bool{true, false} {
+		l := newLab(t)
+		child, n := l.blackhole(l.reserve())
+		ip, _, _ := net.SplitHostPort(child)
+		tld := newZone("zz.").delegate("example.zz.", 60, nsGlue{"ns.example.zz.", ip})
+		if signed {
+			tld.children["example.zz."] = append(tld.children["example.zz."], &dns.DS{Hdr: dns.RR_Header{Name: "example.zz.", Rrtype: dns.TypeDS, Class: dns.ClassINET, Ttl: 60}, KeyTag: 2, Algorithm: 13, DigestType: 2, Digest: strings.Repeat("ab", 32)})
+		}
+		at := l.reserve()
+		l.serveAt(at, tld)
+		r := New(l.options(l.serve(newZone(".").delegate("zz.", 60, nsGlue{"ns.zz.", at}))))
+		want, rcode := 0, dns.RcodeServerFailure
+		if signed {
+			want, rcode = 1, dns.RcodeSuccess
+		}
+		m := resolve(t, r, "example.zz", dns.TypeDS)
+		if m.Rcode != rcode || len(m.Answer) != want || countType(m, dns.TypeDS) != want || n.Load() != 0 {
+			t.Errorf("signed %v, zone asked %d times: %v", signed, n.Load(), m)
+		}
+	}
+}
+
+// An unsigned zone: its parent says itself that there is no DS, some with the NS of the zone next to the SOA. Next to the
+// NS only the SOA of the parent counts: neither that of the zone itself nor a foreign one.
+func TestNoDS(t *testing.T) {
+	setFastTimeouts(t)
+	for _, tc := range []struct {
+		withNS bool
+		soa    string
+	}{{false, "zz."}, {true, "zz."}, {true, "example.zz."}, {true, "other."}} {
+		l := newLab(t)
+		child, n := l.blackhole(l.reserve())
+		ip, _, _ := net.SplitHostPort(child)
+		tld := newZone("zz.").delegate("example.zz.", 60, nsGlue{"ns.example.zz.", ip})
+		at := l.reserve()
+		l.serveAt(at, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+			m := new(dns.Msg)
+			m.SetReply(q)
+			m.Authoritative = true
+			m.Ns = []dns.RR{newZone(tc.soa).soa(60)}
+			if tc.withNS {
+				m.Ns = append(m.Ns, tld.children["example.zz."]...)
+			}
+			w.WriteMsg(m)
+		}))
+		r := New(l.options(l.serve(newZone(".").delegate("zz.", 60, nsGlue{"ns.zz.", at}))))
+		m := resolve(t, r, "example.zz", dns.TypeDS)
+		none := m.Rcode == dns.RcodeSuccess && len(m.Answer) == 0 && len(m.Ns) == 1 && m.Ns[0].Header().Name == "zz."
+		if none != (tc.soa == "zz.") || !none && m.Rcode != dns.RcodeServerFailure || n.Load() != 0 {
+			t.Errorf("%+v, zone asked %d times: %v", tc, n.Load(), m)
+		}
+	}
+}
+
 func TestDelegationKeepsFewServers(t *testing.T) {
 	r := New(Options{})
 	w := &walker{r: r, rc: r.rec, ctx: context.Background(), left: maxUpstreamQueries}

@@ -123,7 +123,7 @@ func TestBlockedAnswer(t *testing.T) {
 		t.Errorf("%d blocked, want 5", n)
 	}
 	// A name that never leaves the node is not the list's to answer.
-	if m := blocking(t, r, l, "x.localhost.", dns.TypeA); m.Rcode != dns.RcodeNameError {
+	if m := blocking(t, r, l, "x.localhost.", dns.TypeA); !hasA(m, "x.localhost.", "127.0.0.1") {
 		t.Errorf("localhost: %v", m)
 	}
 	if m := blocking(t, r, l, "www.example.", dns.TypeA); !hasA(m, "www.example.", "192.0.2.1") {

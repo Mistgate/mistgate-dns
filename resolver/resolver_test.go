@@ -19,6 +19,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -306,7 +307,11 @@ func cert(t *testing.T) (tls.Certificate, *x509.CertPool) {
 }
 func TestEncrypted(t *testing.T) {
 	c, pool := cert(t)
-	h := dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) { w.WriteMsg(answer(q, 60)) })
+	h := dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := answer(q, 60)
+		m.AuthenticatedData = true
+		w.WriteMsg(m)
+	})
 	l, e := net.Listen("tcp", "127.0.0.1:0")
 	if e != nil {
 		t.Fatal(e)
@@ -318,7 +323,9 @@ func TestEncrypted(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, n, l.Addr().String())
 	}
 	r := New(Options{Upstreams: []string{"127.0.0.1:853"}, Dial: dial, RootCAs: pool})
-	if m := unpack(t, r.Exchange(context.Background(), testQuery(t, 1), "a")); len(m.Answer) != 1 {
+	q := unpack(t, testQuery(t, 1))
+	q.AuthenticatedData = true
+	if m := unpack(t, r.Exchange(context.Background(), pack(q), "a")); len(m.Answer) != 1 || !m.AuthenticatedData {
 		t.Fatal(m)
 	}
 	web := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -691,15 +698,32 @@ func TestClientFlags(t *testing.T) {
 		m.AuthenticatedData = true
 		w.WriteMsg(m)
 	}))
-	for _, mode := range []string{"none", "do", "ad"} {
-		q := unpack(t, testQuery(t, 1))
-		if mode == "do" {
-			q.SetEdns0(1232, true)
-		}
-		q.AuthenticatedData = mode == "ad"
-		m := unpack(t, New(Options{Upstreams: []string{addr}}).Exchange(context.Background(), pack(q), ""))
-		if m.Authoritative || !m.RecursionAvailable || m.AuthenticatedData != (mode != "none") {
-			t.Fatal(mode, m)
+	web := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		b, _ := io.ReadAll(req.Body)
+		m := answer(unpack(t, b), 60)
+		m.AuthenticatedData = true
+		w.Write(pack(m))
+	}))
+	web.EnableHTTP2 = true
+	web.StartTLS()
+	defer web.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(web.Certificate())
+	doh := web.URL + "/dns-query"
+	for _, opts := range []Options{{Upstreams: []string{addr}}, {Upstreams: []string{doh}}, {Fallback: []string{addr}, NoRecursion: true}, {Fallback: []string{doh}, NoRecursion: true}} {
+		opts.RootCAs = pool
+		secret := slices.Contains(append(opts.Upstreams, opts.Fallback...), doh)
+		for _, mode := range []string{"none", "do", "ad"} {
+			q := unpack(t, testQuery(t, 1))
+			if mode == "do" {
+				q.SetEdns0(1232, true)
+			}
+			q.AuthenticatedData = mode == "ad"
+			m := unpack(t, New(opts).Exchange(context.Background(), pack(q), ""))
+			// "Validated" counts only from a server that nobody on the way can speak for.
+			if len(m.Answer) != 1 || m.Authoritative || !m.RecursionAvailable || m.AuthenticatedData != (mode != "none" && secret) {
+				t.Fatal(opts.Upstreams, opts.Fallback, mode, m)
+			}
 		}
 	}
 }

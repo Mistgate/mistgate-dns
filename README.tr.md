@@ -153,10 +153,11 @@ ads.example.com
 
 ### Yerel adlar
 
-Yalnızca ev ağında anlamı olan ya da hiçbir yerde anlamı olmayan adlar hemen "böyle bir ad yok" diye yanıtlanır. Kök sunucular `printer.lan` adını duymaz. Bu listenin dışındaki bir ad, örneğin tek başına `printer`, onlara ulaşır.
+Yalnızca ev ağında anlamı olan ya da hiçbir yerde anlamı olmayan adlar kimseye sorulmadan hemen, çoğunlukla "böyle bir ad yok" diye yanıtlanır. Kök sunucular `printer.lan` adını duymaz. Bu listenin dışındaki bir ad, örneğin tek başına `printer`, onlara ulaşır.
 
-- **Her zaman:** `localhost`, `invalid`, `onion`.
+- **Her zaman:** `invalid`, `onion`.
 - **`Upstreams` ayarlı değilse** (bir şirketin kendi sunucuları bunları biliyor olabilir): `local`, `lan`, `home`, `home.arpa`, `internal`, `localdomain` ile özel ve ayrılmış adreslerin ters bölgeleri ([RFC 6303](https://www.rfc-editor.org/rfc/rfc6303), [RFC 7793](https://www.rfc-editor.org/rfc/rfc7793)).
+- **`localhost`** ve altındaki adlar ([RFC 6761](https://www.rfc-editor.org/rfc/rfc6761)): `127.0.0.1` ve `::1`, yani kişinin kendi cihazı; diğer türler için "böyle bir kayıt yok". CNAME'i oraya giden herkese açık bir ad için özyineleme adres vermez.
 - **`resolver.arpa`** ([RFC 9462](https://www.rfc-editor.org/rfc/rfc9462)): "böyle bir kayıt yok", çünkü sunulacak şifreli bir adres yok.
 
 ## Hızlı başlangıç
@@ -268,11 +269,10 @@ Bilmekte fayda var:
 
 **Kodda olmayanlar:**
 
-- **DNSSEC doğrulanmaz.** Özyineleme imzaları da istemez; bu yüzden kendisi doğrulayan bir istemci ondan imza alamaz. `Upstreams` ya da `Fallback` içindeki bir sunucunun "doğrulandı" bayrağı denetlenmeden aktarılır.
+- **DNSSEC doğrulanmaz.** Özyineleme imzaları da istemez; bu yüzden kendisi doğrulayan bir istemci ondan imza alamaz. `Upstreams` ya da `Fallback` içindeki bir sunucunun "doğrulandı" bayrağı yalnızca sunucuya HTTPS ya da TLS ile sorulduysa aktarılır ve denetlenmez.
 - **Dinleyici yok:** UDP ya da TCP sunucusu yok, istemciler için DNS over HTTPS ya da TLS de yok.
 - **Kök ve bölge sunucularına giden trafikte şifreleme yok.**
 - **DNS rebinding'e karşı koruma yok:** özel bir adrese işaret eden herkese açık bir ad olduğu gibi yanıtlanır.
-- **`localhost` için yanıt "böyle bir ad yok" olur,** RFC 6761'in önerdiği `127.0.0.1` değil. Sistemler normalde onu kendileri yanıtlar.
 - **ANY sorguları** kısa bir yer tutucu yanıt alır ([RFC 8482](https://www.rfc-editor.org/rfc/rfc8482)); bölge aktarımı desteklenmez.
 - **Kendi bölgelerinizi tanımlayamazsınız;** engelleme dışında, seçilen adlar için sabit yanıt da belirleyemezsiniz.
 - **Önbellek yeniden başlatmada kaybolur.**
