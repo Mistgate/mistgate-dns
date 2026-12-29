@@ -268,7 +268,7 @@ A server in `Fallback` and `Upstreams` is an IP address, never a name. `New` doe
 
 **Not in the code:**
 
-- **DNSSEC is not validated.** Recursion does not ask for signatures either, so a client that validates by itself gets none from it. From a server in `Upstreams` or `Fallback` its "validated" flag is passed on unchecked.
+- **DNSSEC is not validated.** Recursion does not ask for signatures either, so a client that validates by itself gets none from it. The "validated" flag of a server in `Upstreams` or `Fallback` is passed on only when it was asked over HTTPS or TLS, and is not checked.
 - **No listener:** no UDP or TCP server, no DNS over HTTPS or TLS for clients.
 - **No encryption to root and zone servers.**
 - **No protection against DNS rebinding:** a public name that points at a private address is answered as it is.

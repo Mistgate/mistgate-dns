@@ -279,7 +279,16 @@ func (w *walker) resolve(name string, qtype, qclass uint16, depth int) (*dns.Msg
 // iterate walks referrals from the closest cached zone until an answer or a
 // negative response appears.
 func (w *walker) iterate(name string, qtype, qclass uint16, depth int) (*dns.Msg, error) {
-	zone, servers := w.start(name)
+	from := name
+	if qtype == dns.TypeDS {
+		// The DS of a zone is kept by its parent (RFC 4035 section 3.1.4.1); the zone's own servers say that there is none.
+		if i, end := dns.NextLabel(name, 0); !end {
+			from = name[i:]
+		} else {
+			from = "."
+		}
+	}
+	zone, servers := w.start(from)
 	for step := 0; step < maxReferrals; step++ {
 		resp, err := w.lookup(zone, servers, name, qtype, qclass)
 		if err != nil {

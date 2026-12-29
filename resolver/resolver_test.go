@@ -19,6 +19,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -691,15 +692,32 @@ func TestClientFlags(t *testing.T) {
 		m.AuthenticatedData = true
 		w.WriteMsg(m)
 	}))
-	for _, mode := range []string{"none", "do", "ad"} {
-		q := unpack(t, testQuery(t, 1))
-		if mode == "do" {
-			q.SetEdns0(1232, true)
-		}
-		q.AuthenticatedData = mode == "ad"
-		m := unpack(t, New(Options{Upstreams: []string{addr}}).Exchange(context.Background(), pack(q), ""))
-		if m.Authoritative || !m.RecursionAvailable || m.AuthenticatedData != (mode != "none") {
-			t.Fatal(mode, m)
+	web := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		b, _ := io.ReadAll(req.Body)
+		m := answer(unpack(t, b), 60)
+		m.AuthenticatedData = true
+		w.Write(pack(m))
+	}))
+	web.EnableHTTP2 = true
+	web.StartTLS()
+	defer web.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(web.Certificate())
+	doh := web.URL + "/dns-query"
+	for _, opts := range []Options{{Upstreams: []string{addr}}, {Upstreams: []string{doh}}, {Fallback: []string{addr}, NoRecursion: true}, {Fallback: []string{doh}, NoRecursion: true}} {
+		opts.RootCAs = pool
+		secret := slices.Contains(append(opts.Upstreams, opts.Fallback...), doh)
+		for _, mode := range []string{"none", "do", "ad"} {
+			q := unpack(t, testQuery(t, 1))
+			if mode == "do" {
+				q.SetEdns0(1232, true)
+			}
+			q.AuthenticatedData = mode == "ad"
+			m := unpack(t, New(opts).Exchange(context.Background(), pack(q), ""))
+			// "Validated" counts only from a server that nobody on the way can speak for.
+			if len(m.Answer) != 1 || m.Authoritative || !m.RecursionAvailable || m.AuthenticatedData != (mode != "none" && secret) {
+				t.Fatal(opts.Upstreams, opts.Fallback, mode, m)
+			}
 		}
 	}
 }
