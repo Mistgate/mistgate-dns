@@ -81,9 +81,10 @@ func rootAnchors() []dns.RR {
 
 // validation is what one client lookup may still spend on signatures. It is not safe for concurrent use.
 type validation struct {
-	ctx  context.Context
-	now  uint32 // seconds, as signature times are written
-	left int    // of maxSigChecks
+	ctx    context.Context
+	now    uint32 // seconds, as signature times are written
+	left   int    // of maxSigChecks
+	hashed int    // NSEC3 names, of maxHashes
 }
 
 func newValidation(ctx context.Context, now time.Time) *validation {
@@ -324,7 +325,8 @@ func usableDS(all []*dns.DS) []*dns.DS {
 
 // usableKey reports a key whose signatures we check. Go refuses RSA keys under 1024 bits and exponents over 31 bits,
 // miekg/dns moduli over 4096 bits (RFC 3110 has the layout). Other resolvers accept some of these, so their signatures
-// are not forgeries to us, only unchecked. So with leading zeros, which RFC 3110 forbids. A key that is merely broken stays usable and fails its check.
+// are not forgeries to us, only unchecked. The same goes for leading zeros, which RFC 3110 forbids. A key that is merely
+// broken stays usable and fails its check.
 func usableKey(k *dns.DNSKEY) bool {
 	if !usableAlgorithm(k.Algorithm) {
 		return false
