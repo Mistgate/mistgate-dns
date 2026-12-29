@@ -1915,8 +1915,8 @@ func TestDSIsAskedAtTheParent(t *testing.T) {
 	}
 }
 
-// A parent that knows nothing of DS answers with a referral to the zone. The zone is not asked: what the referral carries
-// is the answer.
+// A parent that knows nothing of DS answers with a referral to the zone. The zone is not asked: the DS in the referral is
+// the answer, and without one there is no answer. That is not "no such record", which would say that the zone is unsigned.
 func TestDSFromAReferral(t *testing.T) {
 	setFastTimeouts(t)
 	for _, signed := range []bool{true, false} {
@@ -1930,8 +1930,12 @@ func TestDSFromAReferral(t *testing.T) {
 		at := l.reserve()
 		l.serveAt(at, tld)
 		r := New(l.options(l.serve(newZone(".").delegate("zz.", 60, nsGlue{"ns.zz.", at}))))
+		want, rcode := 0, dns.RcodeServerFailure
+		if signed {
+			want, rcode = 1, dns.RcodeSuccess
+		}
 		m := resolve(t, r, "example.zz", dns.TypeDS)
-		if m.Rcode != dns.RcodeSuccess || countType(m, dns.TypeDS) != len(m.Answer) || (len(m.Answer) == 1) != signed || n.Load() != 0 {
+		if m.Rcode != rcode || len(m.Answer) != want || countType(m, dns.TypeDS) != want || n.Load() != 0 {
 			t.Errorf("signed %v, zone asked %d times: %v", signed, n.Load(), m)
 		}
 	}
