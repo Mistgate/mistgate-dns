@@ -153,10 +153,11 @@ ads.example.com
 
 ### 本地域名
 
-只在家庭网络中有意义、或在任何地方都没有意义的域名，会立即应答“无此域名”。根服务器不会收到关于 `printer.lan` 的查询。不在此列表中的名称，例如单独的 `printer`，仍会到达根服务器。
+只在家庭网络中有意义、或在任何地方都没有意义的域名，会立即在本地应答，多数为“无此域名”。根服务器不会收到关于 `printer.lan` 的查询。不在此列表中的名称，例如单独的 `printer`，仍会到达根服务器。
 
-- **始终**：`localhost`、`invalid`、`onion`。
+- **始终**：`invalid`、`onion`。
 - **除非设置了 `Upstreams`**（公司自己的服务器可能认识这些名称）：`local`、`lan`、`home`、`home.arpa`、`internal`、`localdomain`，以及私有地址和保留地址的反向区域（[RFC 6303](https://www.rfc-editor.org/rfc/rfc6303)、[RFC 7793](https://www.rfc-editor.org/rfc/rfc7793)）。
+- **`localhost`** 及其下的名称（[RFC 6761](https://www.rfc-editor.org/rfc/rfc6761)）：`127.0.0.1` 和 `::1`，即用户自己的设备；其他类型返回“无此记录”。如果公共域名的 CNAME 指向它，递归不会给出地址。
 - **`resolver.arpa`**（[RFC 9462](https://www.rfc-editor.org/rfc/rfc9462)）：“无此记录”，因为没有可提供的加密地址。
 
 ## 快速开始
@@ -272,7 +273,6 @@ for _, rr := range answer.Answer {
 - **没有监听器**：没有 UDP 或 TCP 服务器，也不向客户端提供 DNS over HTTPS 或 TLS。
 - **到根服务器和区域服务器的查询不加密**。
 - **没有针对 DNS rebinding 的防护**：指向私有地址的公共域名会原样应答。
-- **`localhost` 返回“无此域名”**，而不是 RFC 6761 建议的 `127.0.0.1`。系统通常会自己应答它。
 - **ANY 查询**得到一个简短的占位应答（[RFC 8482](https://www.rfc-editor.org/rfc/rfc8482)），不支持区域传送。
 - **没有自定义区域**，除拦截外，也不能为指定域名设置固定应答。
 - **重启后缓存丢失**。

@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"fmt"
+	"net"
 	"strings"
 
 	"github.com/miekg/dns"
@@ -22,6 +23,8 @@ var (
 		numbered(16, 31, "172.in-addr.arpa") + numbered(64, 127, "100.in-addr.arpa"))
 )
 
+const localhost = "localhost."
+
 func zones(list string) map[string]bool {
 	m := make(map[string]bool)
 	for _, z := range strings.Fields(list) {
@@ -39,13 +42,13 @@ func numbered(from, to int, parent string) string {
 }
 
 // localName says how a name that must not leave the node is answered: no such name, or, for resolver.arpa, no such record
-// (RFC 9462: this resolver has no encrypted address to offer), with the SOA of its zone. nil = an ordinary name.
+// (RFC 9462: this resolver has no encrypted address to offer) and localhost, with the SOA of its zone. nil = an ordinary name.
 func (r *Resolver) localName(name string) (rcode int, soa []dns.RR) {
 	name = strings.ToLower(name)
 	for off, end := 0, false; !end; off, end = dns.NextLabel(name, off) {
 		zone, rcode := name[off:], dns.RcodeNameError
 		switch {
-		case zone == "resolver.arpa.":
+		case zone == "resolver.arpa.", zone == localhost:
 			rcode = dns.RcodeSuccess
 		case neverPublic[zone], len(r.opts.Upstreams) == 0 && notPublic[zone]:
 		default:
@@ -57,13 +60,24 @@ func (r *Resolver) localName(name string) (rcode int, soa []dns.RR) {
 	return 0, nil
 }
 
-// localAnswer is the answer to a question for such a name, nil for an ordinary one.
+// localAnswer is the answer to a question for such a name, nil for an ordinary one. localhost and the names below it are the
+// client's own device (RFC 6761, section 6.3). Only a client that asks for them gets the address: a public name whose CNAME
+// leads there gets "no such record".
 func (r *Resolver) localAnswer(q *dns.Msg) *dns.Msg {
-	rcode, soa := r.localName(q.Question[0].Name)
+	d := q.Question[0]
+	rcode, soa := r.localName(d.Name)
 	if soa == nil {
 		return nil
 	}
 	m := response(q, rcode)
-	m.Ns = soa
+	hdr := dns.RR_Header{Name: d.Name, Rrtype: d.Qtype, Class: d.Qclass, Ttl: soa[0].Header().Ttl}
+	switch own := soa[0].Header().Name == localhost && d.Qclass == dns.ClassINET; {
+	case own && d.Qtype == dns.TypeA:
+		m.Answer = []dns.RR{&dns.A{Hdr: hdr, A: net.IPv4(127, 0, 0, 1)}}
+	case own && d.Qtype == dns.TypeAAAA:
+		m.Answer = []dns.RR{&dns.AAAA{Hdr: hdr, AAAA: net.IPv6loopback}}
+	default:
+		m.Ns = soa
+	}
 	return m
 }

@@ -19,7 +19,7 @@ func TestLocalNamesStayOnTheNode(t *testing.T) {
 		forwards bool   // the owner's servers are asked
 	}{
 		{"Printer.LOCAL.", "local.", true},
-		{"localhost.", "localhost.", false},
+		{"nothing.invalid.", "invalid.", false},
 		{"x.onion.", "onion.", false},
 		{"_dns.resolver.arpa.", "resolver.arpa.", false},
 		{"wpad.lan.", "lan.", true},
@@ -68,6 +68,34 @@ func TestLocalNamesStayOnTheNode(t *testing.T) {
 	}
 }
 
+// localhost is the client's own device, whoever the upstreams are, and nobody else is asked.
+func TestLocalhost(t *testing.T) {
+	for _, opts := range []Options{{}, {Upstreams: []string{"192.0.2.1"}}} {
+		opts.Dial = func(context.Context, string, string) (net.Conn, error) {
+			t.Error("asked outside")
+			return nil, errors.New("asked outside")
+		}
+		r := New(opts)
+		for _, name := range []string{"localhost.", "LocalHost.", "app.dev.localhost."} {
+			for qtype, want := range map[uint16]string{dns.TypeA: "127.0.0.1", dns.TypeAAAA: "::1", dns.TypeHTTPS: "", dns.TypeMX: "", dns.TypeCNAME: ""} {
+				q := new(dns.Msg)
+				q.SetQuestion(name, qtype)
+				q.AuthenticatedData = true
+				m := unpack(t, r.Exchange(context.Background(), pack(q), ""))
+				if m.Rcode != dns.RcodeSuccess || m.AuthenticatedData {
+					t.Errorf("%s, type %d: %v", name, qtype, m)
+				} else if want == "" {
+					if len(m.Answer) != 0 || len(m.Ns) != 1 || !hasSOA(m) || !strings.EqualFold(m.Ns[0].Header().Name, "localhost.") {
+						t.Errorf("%s, type %d: %v", name, qtype, m)
+					}
+				} else if len(m.Answer) != 1 || len(m.Ns) != 0 || m.Answer[0].Header().Name != name || m.Answer[0].Header().Rrtype != qtype || m.Answer[0].Header().Ttl != 3600 || !strings.HasSuffix(m.Answer[0].String(), "\t"+want) {
+					t.Errorf("%s, type %d: %v", name, qtype, m)
+				}
+			}
+		}
+	}
+}
+
 func dnsReverse(t *testing.T, ip string) string {
 	t.Helper()
 	name, err := dns.ReverseAddr(ip)
@@ -106,6 +134,7 @@ func TestLocalNamesInChainsStayOnTheNode(t *testing.T) {
 	root := newZone(".").delegate("test.", 300, nsGlue{"ns.test.", testIP})
 	l.serveAt(testIP, newZone("test.").
 		cname("printer.test.", "Printer.LAN.", 300).
+		cname("me.test.", "app.LocalHost.", 300).
 		cname("ddr.test.", "_dns.resolver.arpa.", 300).
 		delegate("child.test.", 300, nsGlue{"ns.home.arpa.", ""}))
 	r := New(l.options(l.serveAt(rootIP, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
@@ -120,10 +149,13 @@ func TestLocalNamesInChainsStayOnTheNode(t *testing.T) {
 	}{
 		{"printer.test.", "lan.", dns.RcodeNameError},
 		{"ddr.test.", "resolver.arpa.", dns.RcodeSuccess},
+		{"me.test.", "localhost.", dns.RcodeSuccess}, // and no address: only a client that asks for localhost itself gets it
 	} {
-		m := resolve(t, r, tc.name, dns.TypeA)
-		if m.Rcode != tc.rcode || len(m.Answer) != 1 || m.Answer[0].Header().Rrtype != dns.TypeCNAME || len(m.Ns) != 1 || m.Ns[0].Header().Name != tc.zone {
-			t.Errorf("%s: %v", tc.name, m)
+		for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+			m := resolve(t, r, tc.name, qtype)
+			if m.Rcode != tc.rcode || len(m.Answer) != 1 || m.Answer[0].Header().Rrtype != dns.TypeCNAME || len(m.Ns) != 1 || m.Ns[0].Header().Name != tc.zone {
+				t.Errorf("%s: %v", tc.name, m)
+			}
 		}
 	}
 	if m := resolve(t, r, "www.child.test.", dns.TypeA); m.Rcode != dns.RcodeServerFailure {
