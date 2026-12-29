@@ -17,6 +17,7 @@ server:
 	module-config: "validator iterator"
 	auto-trust-anchor-file: "/var/lib/unbound/compare.key"
 	do-ip6: no
+	ede: yes
 remote-control:
 	control-enable: no
 CONF

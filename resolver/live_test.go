@@ -281,9 +281,16 @@ func TestLiveDNSSEC(t *testing.T) {
 				return
 			}
 			var ok bool
-			if want, _, ok = askUnbound(unbound, name, qtype); !ok {
+			var m *dns.Msg
+			for range 3 { // Unbound starts empty, and some servers are far away
+				if want, m, ok = askUnbound(unbound, name, qtype); ok {
+					break
+				}
+				time.Sleep(time.Second)
+			}
+			if !ok {
 				count("unbound could not tell")
-				t.Logf("no reference %-44s %s", name, dns.TypeToString[qtype])
+				t.Logf("no reference %-44s %-6s %s", name, dns.TypeToString[qtype], strings.ReplaceAll(fmt.Sprint(m), "\n", " "))
 				return
 			}
 			if got.status == want {
@@ -299,6 +306,14 @@ func TestLiveDNSSEC(t *testing.T) {
 			}
 		}
 		count("different")
+		for _, about := range []uint16{qtype, dns.TypeDS, dns.TypeDNSKEY, dns.TypeSOA} {
+			q := new(dns.Msg)
+			q.SetQuestion(name, about)
+			q.SetEdns0(1232, true)
+			q.CheckingDisabled = true
+			m, _, err := (&dns.Client{Net: "tcp", Timeout: 15 * time.Second}).Exchange(q, unbound)
+			t.Log(m, err)
+		}
 		t.Errorf("%s %s: %s (reason %d), Unbound says %s", name, dns.TypeToString[qtype], words[got.status], got.reason,
 			words[want])
 	}

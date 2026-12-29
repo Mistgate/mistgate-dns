@@ -20,6 +20,9 @@ import (
 // The signed lab: zones that sign what they say, on the loopback addresses of lab. The server does what an
 // authoritative one does: referrals, CNAME, DNAME, wildcards, NSEC and NSEC3.
 
+// zonesMu guards all zones: tests change them while the servers run.
+var zonesMu sync.Mutex
+
 type szone struct {
 	name                  string
 	key                   secKey
@@ -39,12 +42,16 @@ func newSZone(t testing.TB, name, kind string) *szone {
 }
 
 func (z *szone) setKey(k secKey) {
+	zonesMu.Lock()
+	defer zonesMu.Unlock()
 	z.key = k
 	z.data[z.name] = slices.DeleteFunc(z.data[z.name], func(rr dns.RR) bool { return rr.Header().Rrtype == dns.TypeDNSKEY })
 	z.data[z.name] = append(z.data[z.name], dns.Copy(k.rr))
 }
 
 func (z *szone) add(t testing.TB, records ...string) {
+	zonesMu.Lock()
+	defer zonesMu.Unlock()
 	for _, rr := range rrs(t, records...) {
 		name := rr.Header().Name
 		z.data[name] = append(z.data[name], rr)
@@ -64,6 +71,8 @@ func (z *szone) delegate(t testing.TB, child *szone, ips ...string) {
 }
 
 func (z *szone) setDS(child string, ds ...*dns.DS) {
+	zonesMu.Lock()
+	defer zonesMu.Unlock()
 	z.data[child] = slices.DeleteFunc(z.data[child], func(rr dns.RR) bool { return rr.Header().Rrtype == dns.TypeDS })
 	for _, d := range ds {
 		c := dns.Copy(d).(*dns.DS)
@@ -296,7 +305,9 @@ func (s *sserver) ServeDNS(w dns.ResponseWriter, q *dns.Msg) {
 	if zone == nil {
 		m.Rcode = dns.RcodeRefused
 	} else {
+		zonesMu.Lock()
 		zone.answer(s.t, m, name, qtype, do)
+		zonesMu.Unlock()
 	}
 	if s.edit != nil {
 		s.edit(q, m, network)
