@@ -67,10 +67,10 @@ var sigSlots = make(chan struct{}, runtime.GOMAXPROCS(0))
 var verifySig = (*dns.RRSIG).Verify
 
 // rootAnchors are the keys of the root, from https://data.iana.org/root-anchors/root-anchors.xml. 20326 is revoked on
-// 2027-01-11 and gone on 2027-03-22: remove it then.
+// 2027-01-11 and gone on 2027-03-22: remove it then. The keys of the root are believed a day at a time.
 func rootAnchors() []dns.RR {
 	anchor := func(tag uint16, digest string) dns.RR {
-		return &dns.DS{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeDS, Class: dns.ClassINET},
+		return &dns.DS{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeDS, Class: dns.ClassINET, Ttl: 86400},
 			KeyTag: tag, Algorithm: dns.RSASHA256, DigestType: dns.SHA256, Digest: digest}
 	}
 	return []dns.RR{
