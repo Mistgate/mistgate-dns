@@ -41,6 +41,7 @@ type verdict struct {
 	reason   bogusReason // set with secBogus
 	ttl      uint32      // set with secSecure, secInsecure and wildcard: the result is kept no longer than this
 	wildcard string      // the records were made from this wildcard: unchecked until a proof says no closer name exists
+	why      uncheckedWhy
 }
 
 func bogus(r bogusReason) verdict { return verdict{status: secBogus, reason: r} }
@@ -70,7 +71,7 @@ var verifySig = (*dns.RRSIG).Verify
 // 2027-01-11 and gone on 2027-03-22: remove it then.
 func rootAnchors() []dns.RR {
 	anchor := func(tag uint16, digest string) dns.RR {
-		return &dns.DS{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeDS, Class: dns.ClassINET},
+		return &dns.DS{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeDS, Class: dns.ClassINET, Ttl: 86400},
 			KeyTag: tag, Algorithm: dns.RSASHA256, DigestType: dns.SHA256, Digest: digest}
 	}
 	return []dns.RR{
@@ -243,7 +244,7 @@ func (v *validation) rrset(zone string, keys, set []dns.RR, sigs []*dns.RRSIG) v
 	}
 	// A key we do not use may well have signed. A failed check beside it says nothing: tags collide.
 	if unusable {
-		return verdict{}
+		return unchecked(whyKey)
 	}
 	return bogus(reason)
 }

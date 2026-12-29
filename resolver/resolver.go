@@ -93,6 +93,7 @@ type Resolver struct {
 	probing   sync.Map // forwarders being checked right now
 	stats     counters
 	rec       *recursor
+	aud       *auditor // the DNSSEC audit, see dnssec_chain.go
 }
 
 func New(opts Options) *Resolver {
@@ -104,6 +105,7 @@ func New(opts Options) *Resolver {
 	}
 	r := &Resolver{opts: opts, buckets: make(map[[32]byte]bucket), busy: make(map[[32]byte]*share), flights: make(map[[32]byte]*flight), slots: make(chan struct{}, 512), dead: make(map[string]time.Time)}
 	r.rec = newRecursor(&r.opts)
+	r.aud = newAuditor(&r.opts)
 	if opts.CacheBytes < 0 {
 		opts.CacheBytes = 0
 	}

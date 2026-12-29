@@ -3,9 +3,11 @@ package resolver
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -135,4 +137,188 @@ func TestLiveRecursionPopularNames(t *testing.T) {
 		}
 	}
 	t.Logf("SUMMARY %d questions: %d through the fallback, %d over 500 ms, %d not NOERROR; TCP %d, failed %d; %+v", total, viaFallback, slow, bad, tcp.Load(), failed.Load(), r.Stats())
+}
+
+// Names for TestLiveDNSSEC. A name alone is asked for A. What each of them is does not matter to the test, Unbound says:
+// they are picked to reach signed zones with NSEC and NSEC3, Opt-Out, compact denial, wildcards, CNAMEs from signed into
+// unsigned zones and back, unsigned zones, zones that are broken on purpose, and names that do not exist.
+const liveSigned = `ietf.org www.ietf.org datatracker.ietf.org iana.org icann.org www.icann.org internetsociety.org isc.org
+	www.isc.org nlnetlabs.nl www.nlnetlabs.nl nic.cz www.nic.cz labs.nic.cz knot-dns.cz knot-resolver.cz turris.cz seznam.cz
+	cloudflare.com www.cloudflare.com developers.cloudflare.com one.one.one.one cloudflare-dns.com dns.google quad9.net
+	paypal.com www.paypal.com comcast.net www.comcast.com verisign.com verisignlabs.com powerdns.com internet.nl sidn.nl
+	ripe.net www.ripe.net apnic.net arin.net lacnic.net afrinic.net debian.org www.debian.org kernel.org freebsd.org
+	netbsd.org fedoraproject.org torproject.org eff.org switch.ch nic.ch denic.de bund.de www.bsi.bund.de iis.se
+	internetstiftelsen.se nrk.no uninett.no nic.br registro.br www.gov.br nasa.gov www.nist.gov whitehouse.gov usa.gov
+	irs.gov cdc.gov fbi.gov senate.gov www.gov.uk ripn.net cctld.ru tcinet.ru msk-ix.ru xn--e1ajeds9e.xn--p1ai
+	xn--d1abbgf6aiiy.xn--p1ai xn--80aswg.xn--p1ai dnssec.works sigok.verteiltesysteme.net sigok.ippacket.stream
+	example.com example.net example.org www.example.com`
+
+const liveUnsigned = `google.com www.google.com youtube.com facebook.com www.facebook.com instagram.com x.com twitter.com
+	rutracker.org wikipedia.org www.wikipedia.org github.com gitlab.com stackoverflow.com microsoft.com www.microsoft.com
+	apple.com www.apple.com amazon.com www.amazon.com netflix.com reddit.com whatsapp.com web.whatsapp.com telegram.org
+	tiktok.com linkedin.com openai.com claude.ai baidu.com taobao.com qq.com yandex.ru vk.com ok.ru mail.ru ozon.ru
+	wildberries.ru avito.ru rutube.ru www.sberbank.ru www.gosuslugi.ru habr.com www.bbc.co.uk nytimes.com cnn.com`
+
+const liveBroken = `dnssec-failed.org www.dnssec-failed.org rhybar.cz www.rhybar.cz brokendnssec.net www.brokendnssec.net
+	sigfail.verteiltesysteme.net sigfail.ippacket.stream fail01.dnssec.works fail02.dnssec.works fail03.dnssec.works
+	fail04.dnssec.works`
+
+// Other types and names that are not there, under NSEC, NSEC3 with Opt-Out (com) and compact denial (cloudflare.com).
+const liveOther = `ietf.org/AAAA ietf.org/MX ietf.org/TXT ietf.org/DS ietf.org/DNSKEY nic.cz/NS nic.cz/MX cloudflare.com/DS
+	cloudflare.com/TXT cloudflare.com/HTTPS google.com/DS google.com/MX facebook.com/AAAA com/DS com/NS org/DNSKEY ru/DS
+	ru/NS xn--p1ai/DS cz/SOA nx-7f3a1c.ietf.org nx-7f3a1c.nic.cz nx-7f3a1c.com nx-7f3a1c.net nx-7f3a1c.org
+	nx-7f3a1c.cloudflare.com a.b.nx-7f3a1c.cloudflare.com nx-7f3a1c.ru nx-7f3a1c.se nx-7f3a1c.ch nx-7f3a1c
+	nx-7f3a1c.google.com nx-7f3a1c.paypal.com _nx._tcp.isc.org/SRV ietf.org/CAA debian.org/SSHFP`
+
+// liveNames is the list above, or the names of the file in RESOLVER_NAMES: one to a line, anything up to a comma ignored,
+// as in the "rank,domain" lists of popular names.
+func liveNames(t *testing.T) []string {
+	path := os.Getenv("RESOLVER_NAMES")
+	if path == "" {
+		return strings.Fields(strings.Join([]string{liveSigned, liveUnsigned, liveBroken, liveOther}, " "))
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, line := range strings.Fields(string(b)) {
+		names = append(names, line[strings.LastIndexByte(line, ',')+1:])
+	}
+	return names[:min(len(names), 10_000)]
+}
+
+// askUnbound returns what a validating Unbound makes of a question: SERVFAIL that goes away with checking disabled is
+// bogus, AD is secure, any other answer insecure. false: it could not tell.
+func askUnbound(addr, name string, qtype uint16) (secStatus, *dns.Msg, bool) {
+	q := new(dns.Msg)
+	q.SetQuestion(name, qtype)
+	q.SetEdns0(1232, true)
+	q.AuthenticatedData = true
+	c := &dns.Client{Net: "tcp", Timeout: 15 * time.Second}
+	m, _, err := c.Exchange(q, addr)
+	switch {
+	case err != nil:
+	case m.Rcode == dns.RcodeServerFailure:
+		q.CheckingDisabled = true
+		if m, _, err = c.Exchange(q, addr); err == nil && m.Rcode != dns.RcodeServerFailure {
+			return secBogus, m, true
+		}
+	case m.Rcode != dns.RcodeSuccess && m.Rcode != dns.RcodeNameError:
+	case m.AuthenticatedData:
+		return secSecure, m, true
+	default:
+		return secInsecure, m, true
+	}
+	return secUnchecked, m, false
+}
+
+// stricterThanUnbound names a reason for which a zone that Unbound finds secure is insecure to us, or nothing: keys of
+// an algorithm we do not use (RSASHA1, RFC 9905), or more NSEC3 iterations than we work out (Unbound allows 150).
+func stricterThanUnbound(addr, name string) string {
+	for i := dns.CountLabel(name) - 1; i >= 0; i-- {
+		zone := lastLabels(name, dns.CountLabel(name)-i)
+		if _, m, ok := askUnbound(addr, zone, dns.TypeDS); ok {
+			var ds []*dns.DS
+			for _, rr := range m.Answer {
+				if d, isDS := rr.(*dns.DS); isDS {
+					ds = append(ds, d)
+				}
+			}
+			if len(ds) > 0 && len(usableDS(ds)) == 0 {
+				return fmt.Sprintf("%s has algorithm %d", zone, ds[0].Algorithm)
+			}
+		}
+		if _, m, ok := askUnbound(addr, zone, dns.TypeNSEC3PARAM); ok {
+			for _, rr := range m.Answer {
+				if p, is := rr.(*dns.NSEC3PARAM); is && p.Iterations > maxIterations {
+					return fmt.Sprintf("%s has %d NSEC3 iterations", zone, p.Iterations)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// TestLiveDNSSEC compares the verdicts of the audit with those of a validating Unbound at RESOLVER_UNBOUND (host:port).
+// A difference that we cannot explain fails it. What we could not check is counted apart.
+func TestLiveDNSSEC(t *testing.T) {
+	unbound := os.Getenv("RESOLVER_UNBOUND")
+	if os.Getenv("RESOLVER_LIVE") == "" || unbound == "" {
+		t.Skip("set RESOLVER_LIVE=1 on a clean network and RESOLVER_UNBOUND to a validating Unbound")
+	}
+	words := [...]string{secUnchecked: "unchecked", secSecure: "secure", secInsecure: "insecure", secBogus: "bogus"}
+	names := liveNames(t)
+	r := New(Options{CacheBytes: 4 << 20})
+	var mu sync.Mutex
+	counts := map[string]int{}
+	count := func(what string) {
+		mu.Lock()
+		defer mu.Unlock()
+		counts[what]++
+	}
+	check := func(entry string) {
+		name, qtype := entry, dns.TypeA
+		if at := strings.IndexByte(entry, '/'); at >= 0 {
+			name, qtype = entry[:at], dns.StringToType[entry[at+1:]]
+		}
+		name = dns.Fqdn(name)
+		var got verdict
+		var want secStatus
+		// A difference is checked once more from nothing: servers answer differently from one minute to the next.
+		for try := range 2 {
+			audited := r
+			if try > 0 {
+				audited = New(Options{CacheBytes: 1 << 20})
+			}
+			got = audited.audit(context.Background(), name, qtype)
+			if got.status == secUnchecked {
+				if got.why == whyRootKey {
+					t.Error("no key of the root matches an anchor: the anchors are out of date")
+				}
+				count("unchecked")
+				t.Logf("unchecked %-44s %-6s why=%d", name, dns.TypeToString[qtype], got.why)
+				return
+			}
+			var ok bool
+			if want, _, ok = askUnbound(unbound, name, qtype); !ok {
+				count("unbound could not tell")
+				t.Logf("no reference %-44s %s", name, dns.TypeToString[qtype])
+				return
+			}
+			if got.status == want {
+				count(words[want])
+				return
+			}
+		}
+		if got.status == secInsecure && want == secSecure {
+			if why := stricterThanUnbound(unbound, name); why != "" {
+				count("explained")
+				t.Logf("explained %-44s %-6s %s", name, dns.TypeToString[qtype], why)
+				return
+			}
+		}
+		count("different")
+		t.Errorf("%s %s: %s (reason %d), Unbound says %s", name, dns.TypeToString[qtype], words[got.status], got.reason,
+			words[want])
+	}
+	queue := make(chan string)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for entry := range queue {
+				check(entry)
+			}
+		})
+	}
+	start := time.Now()
+	for _, name := range names {
+		queue <- name
+	}
+	close(queue)
+	wg.Wait()
+	t.Logf("SUMMARY %d names in %v: %v", len(names), time.Since(start).Round(time.Second), counts)
+	if counts["unchecked"] > len(names)/10 || counts["secure"] == 0 {
+		t.Errorf("too little was checked: %v", counts)
+	}
 }

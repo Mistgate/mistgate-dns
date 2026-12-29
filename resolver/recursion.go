@@ -201,6 +201,7 @@ type walker struct {
 	left        int
 	qmin        int // minimised queries spent by this lookup
 	nsResolving map[string]bool
+	do          bool // ask for signatures: only the DNSSEC audit does, people's queries do not
 }
 
 func (r *Resolver) recurse(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
@@ -506,7 +507,7 @@ func (w *walker) query(server netip.AddrPort, network, name string, qtype, qclas
 	q.RecursionDesired = false
 	q.Id = randomID()
 	if edns {
-		q.SetEdns0(1232, false)
+		q.SetEdns0(1232, w.do)
 	}
 	ctx, cancel := context.WithTimeout(w.ctx, recursionTimeout)
 	defer cancel()

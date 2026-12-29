@@ -3,6 +3,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  # By hand: the DNSSEC verdicts on many popular names, see the job dnssec-names.
+  workflow_dispatch:
+    inputs:
+      names:
+        description: How many names of the Tranco list to compare with Unbound, at most 10000
+        default: "10000"
 permissions:
   contents: read
 jobs:
@@ -30,9 +36,31 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - run: sh .github/scripts/unbound.sh
       - run: go test -count=1 -run TestLive -v ./resolver
         env:
           RESOLVER_LIVE: "1"
+          RESOLVER_UNBOUND: 127.0.0.1:5353
+  # Only when started by hand: many names, a long time.
+  dnssec-names:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: sh .github/scripts/unbound.sh
+      - run: |
+          curl -fsSL -o "$RUNNER_TEMP/top.zip" https://tranco-list.eu/top-1m.csv.zip
+          unzip -p "$RUNNER_TEMP/top.zip" | head -n "$COUNT" > "$RUNNER_TEMP/names.csv"
+        env:
+          COUNT: ${{ inputs.names }}
+      - run: go test -count=1 -timeout 60m -run TestLiveDNSSEC -v ./resolver
+        env:
+          RESOLVER_LIVE: "1"
+          RESOLVER_UNBOUND: 127.0.0.1:5353
+          RESOLVER_NAMES: ${{ runner.temp }}/names.csv
   vuln:
     runs-on: ubuntu-latest
     steps:
