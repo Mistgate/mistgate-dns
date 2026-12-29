@@ -1941,10 +1941,14 @@ func TestDSFromAReferral(t *testing.T) {
 	}
 }
 
-// An unsigned zone: its parent says itself that there is no DS, some with the NS of the zone next to the SOA.
+// An unsigned zone: its parent says itself that there is no DS, some with the NS of the zone next to the SOA. Next to the
+// NS only the SOA of the parent counts: neither that of the zone itself nor a foreign one.
 func TestNoDS(t *testing.T) {
 	setFastTimeouts(t)
-	for _, withNS := range []bool{false, true} {
+	for _, tc := range []struct {
+		withNS bool
+		soa    string
+	}{{false, "zz."}, {true, "zz."}, {true, "example.zz."}, {true, "other."}} {
 		l := newLab(t)
 		child, n := l.blackhole(l.reserve())
 		ip, _, _ := net.SplitHostPort(child)
@@ -1954,16 +1958,17 @@ func TestNoDS(t *testing.T) {
 			m := new(dns.Msg)
 			m.SetReply(q)
 			m.Authoritative = true
-			m.Ns = []dns.RR{tld.soa(60)}
-			if withNS {
+			m.Ns = []dns.RR{newZone(tc.soa).soa(60)}
+			if tc.withNS {
 				m.Ns = append(m.Ns, tld.children["example.zz."]...)
 			}
 			w.WriteMsg(m)
 		}))
 		r := New(l.options(l.serve(newZone(".").delegate("zz.", 60, nsGlue{"ns.zz.", at}))))
 		m := resolve(t, r, "example.zz", dns.TypeDS)
-		if m.Rcode != dns.RcodeSuccess || len(m.Answer) != 0 || len(m.Ns) != 1 || m.Ns[0].Header().Name != "zz." || n.Load() != 0 {
-			t.Errorf("NS %v, zone asked %d times: %v", withNS, n.Load(), m)
+		none := m.Rcode == dns.RcodeSuccess && len(m.Answer) == 0 && len(m.Ns) == 1 && m.Ns[0].Header().Name == "zz."
+		if none != (tc.soa == "zz.") || !none && m.Rcode != dns.RcodeServerFailure || n.Load() != 0 {
+			t.Errorf("%+v, zone asked %d times: %v", tc, n.Load(), m)
 		}
 	}
 }
