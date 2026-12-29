@@ -290,7 +290,7 @@ func TestRootAnchors(t *testing.T) {
 		ds := rr.(*dns.DS)
 		made := root(257, public[ds.KeyTag]).(*dns.DNSKEY).ToDS(dns.SHA256)
 		if made.KeyTag != ds.KeyTag || made.Algorithm != ds.Algorithm || ds.DigestType != dns.SHA256 ||
-			!strings.EqualFold(made.Digest, ds.Digest) || ds.Hdr.Name != "." || ds.Hdr.Class != dns.ClassINET {
+			!strings.EqualFold(made.Digest, ds.Digest) || ds.Hdr.Name != "." || ds.Hdr.Class != dns.ClassINET || ds.Hdr.Ttl == 0 {
 			t.Errorf("anchor %d does not match the published key", ds.KeyTag)
 		}
 		// "No signature" says the anchor matched the key, "no key" that it did not.

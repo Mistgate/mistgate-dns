@@ -16,10 +16,11 @@ import (
 const bogusNoProof = bogusSignature + 1
 
 const (
-	maxProofRecords = 8  // NSEC or NSEC3 records of one response: a proof takes three
-	maxHashes       = 32 // NSEC3 names hashed in one lookup
-	maxIterations   = 50 // above it a proof is not worked out (RFC 9276 section 3.2)
-	maxSaltBytes    = 64 // no salt is recommended; the wire allows 255
+	maxSection      = 128 // records of a section that are looked at
+	maxProofRecords = 8   // NSEC or NSEC3 records of one response: a proof takes three
+	maxHashes       = 32  // NSEC3 names hashed in one lookup
+	maxIterations   = 50  // above it a proof is not worked out (RFC 9276 section 3.2)
+	maxSaltBytes    = 64  // no salt is recommended; the wire allows 255
 )
 
 // absence is what the verified records of one response can prove. secSecure: proven. secInsecure: an Opt-Out span
@@ -65,8 +66,8 @@ func (v *validation) expansion(zone string, keys, authority []dns.RR, name strin
 
 // delegation tells what zone says about child when a referral or a DS answer brings no DS set. secInsecure: child is,
 // or with Opt-Out or too many iterations may be, delegated without a DS, so nothing below it can be checked. secSecure:
-// child is no delegation, so it is still zone. Anything else: unproven, and the chain stops here. A name that does not
-// exist is not one to ask about, that is what noName and noData are for.
+// child is no delegation, so it is still zone, also when a wildcard answers for a child that does not exist. Anything
+// else: unproven, and the chain stops here. A name that nothing answers for is a matter for noName.
 func (v *validation) delegation(zone string, keys, authority []dns.RR, child string) verdict {
 	return v.prove(zone, keys, authority, child, false, func(a absence, child string) secStatus { return a.delegation(child) })
 }
@@ -102,6 +103,9 @@ func (v *validation) read(zone string, keys, authority []dns.RR, soa bool) (abse
 	var order []id
 	var params *dns.NSEC3 // of the first NSEC3 record; all must agree
 	records, nsecs := 0, 0
+	if len(authority) > maxSection {
+		return nil, verdict{}
+	}
 	for _, rr := range authority {
 		key := id{rrtype: rr.Header().Rrtype}
 		switch r := rr.(type) {
@@ -256,7 +260,10 @@ func lacks(types []uint16, qtype uint16) secStatus {
 	has := func(t uint16) bool { return slices.Contains(types, t) }
 	switch {
 	case qtype == dns.TypeANY:
-		return proven(len(types) == 0)
+		// NXNAME marks a name that does not exist, for servers that sign answers as they go (RFC 9824).
+		return proven(!slices.ContainsFunc(types, func(t uint16) bool {
+			return t != dns.TypeRRSIG && t != dns.TypeNSEC && t != dns.TypeNXNAME
+		}))
 	case has(qtype) || has(dns.TypeCNAME): // a CNAME answers for every type (RFC 6840 section 4.3)
 		return secBogus
 	case qtype == dns.TypeDS:
@@ -350,7 +357,10 @@ func (p *nsecProof) noCloser(name, encloser string) secStatus {
 }
 
 func (p *nsecProof) delegation(child string) secStatus {
-	match, _, nonTerminal := p.find(child)
+	match, cover, nonTerminal := p.find(child)
+	if match == nil && cover != nil && !nonTerminal {
+		match, _, nonTerminal = p.find(wildcardOf(closest(child, cover)))
+	}
 	if match != nil {
 		return uncut(match.types)
 	}
@@ -502,12 +512,19 @@ func (p *nsec3Proof) delegation(child string) secStatus {
 	if match := p.match(hash); match != nil {
 		return uncut(match.types)
 	}
-	_, next, status := p.encloser(child, hash)
+	ancestor, next, status := p.encloser(child, hash)
 	if status != secSecure {
 		return status
 	}
 	if next.optOut {
 		return secInsecure
+	}
+	wildcard, ok := p.hash(wildcardOf(ancestor))
+	if !ok {
+		return secUnchecked
+	}
+	if match := p.match(wildcard); match != nil {
+		return uncut(match.types)
 	}
 	return secBogus
 }

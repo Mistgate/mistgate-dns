@@ -390,6 +390,65 @@ func TestTypeBits(t *testing.T) {
 	wantProof(t, "a name that does not exist", z.delegation("ml.example.", z.auth("b.example.", "example.")), secBogus)
 }
 
+// Below a wildcard there is no delegation, and the server says so with the wildcard's own record.
+func TestNoDelegationBelowAWildcard(t *testing.T) {
+	nsec, nsec3 := newAbsZone(t, "example.", rfc4035NSEC...), newAbsZone(t, "example.", rfc5155(0)...)
+	wantProof(t, "NSEC", nsec.delegation("z.w.example.", nsec.auth("x.y.w.example.", "*.w.example.")), secSecure)
+	wantProof(t, "NSEC without the wildcard", nsec.delegation("z.w.example.", nsec.auth("x.y.w.example.")), secBogus)
+	wantProof(t, "NSEC3", nsec3.delegation("z.w.example.", nsec3.auth("k8ud", "q04j", "r53b")), secSecure)
+	wantProof(t, "NSEC3 without the wildcard", nsec3.delegation("z.w.example.", nsec3.auth("k8ud", "q04j")), secBogus)
+}
+
+// Servers that sign as they answer make records for the name asked: "there is a name, with nothing at it" (RFC 9824),
+// or the narrowest span around it (RFC 4470).
+func TestRecordsMadeForTheQuestion(t *testing.T) {
+	compact := newAbsZone(t, "example.",
+		"example. 300 IN SOA ns1.example. a.example. 1 2 3 4 300",
+		`nx.example. 300 IN NSEC \000.nx.example. RRSIG NSEC TYPE128`,
+		`www.example. 300 IN NSEC \000.www.example. A RRSIG NSEC`)
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeDS, dns.TypeANY} {
+		wantProof(t, "no name "+dns.TypeToString[qtype], compact.noData("nx.example.", qtype, compact.auth("SOA", "nx.example.")), secSecure)
+	}
+	wantProof(t, "no cut", compact.delegation("nx.example.", compact.auth("SOA", "nx.example.")), secSecure)
+	wantProof(t, "no AAAA", compact.noData("www.example.", dns.TypeAAAA, compact.auth("www.example.")), secSecure)
+	wantProof(t, "ANY of a name with A", compact.noData("www.example.", dns.TypeANY, compact.auth("www.example.")), secBogus)
+
+	narrow := newAbsZone(t, "example.",
+		`nw~.example. 300 IN NSEC nx\000.example. RRSIG NSEC`,
+		`\).example. 300 IN NSEC +.example. RRSIG NSEC`)
+	auth := []dns.RR{narrow.records[0], narrow.sigs[0], narrow.records[1], narrow.sigs[1]}
+	wantProof(t, "a span around the name", narrow.noName("nx.example.", auth), secSecure)
+	wantProof(t, "a name one label deeper", narrow.noName("a.nx.example.", auth), secSecure)
+	wantProof(t, "a name outside the span", narrow.noName("ny.example.", auth), secBogus)
+}
+
+// From a packet, miekg/dns gives the next hash in capitals.
+func TestNSEC3FromAPacket(t *testing.T) {
+	z := newAbsZone(t, "example.", rfc5155(0)...)
+	m := &dns.Msg{Compress: true, Ns: z.auth("SOA", "0p9m", "b4um", "35mt")}
+	b, err := m.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got dns.Msg
+	if err := got.Unpack(b); err != nil {
+		t.Fatal(err)
+	}
+	wantProof(t, "name error", z.noName("a.c.x.w.example.", got.Ns), secSecure)
+	covered := map[secStatus]int{}
+	for i := range 100 { // hashes of every kind, inside the three spans and outside
+		name, from := fmt.Sprintf("n%d.example.", i), verdict{wildcard: "*.example.", ttl: 60}
+		plain := check().expansion("example.", z.keys, m.Ns, name, from).status
+		covered[plain]++
+		if packed := check().expansion("example.", z.keys, got.Ns, name, from).status; packed != plain {
+			t.Errorf("%s: %d from a packet, %d before", name, packed, plain)
+		}
+	}
+	if covered[secSecure] < 10 || covered[secBogus] < 10 {
+		t.Error(covered)
+	}
+}
+
 // The name asked may come in any case and with any escapes.
 func TestProofNameSpelling(t *testing.T) {
 	for _, z := range []*absZone{newAbsZone(t, "example.", rfc4035NSEC...), newAbsZone(t, "example.", rfc5155(0)...)} {
@@ -552,6 +611,12 @@ func TestProofLimits(t *testing.T) {
 	} {
 		want(t, name+" after the hashes", got, secUnchecked, bogusNone)
 	}
+	v = check()
+	v.hashed = maxHashes - 2
+	want(t, "wildcard at the hash limit", v.delegation("example.", z.keys, z.auth("k8ud", "q04j", "r53b"), "z.w.example."),
+		secUnchecked, bogusNone)
+	want(t, "records", check().noData("example.", z.keys, append(z.auth("2t7b"), slices.Repeat(rrs(t, "x. 1 IN A 192.0.2.1"), maxSection)...),
+		"ns1.example.", dns.TypeMX), secUnchecked, bogusNone)
 	// Every place that hashes stops at the limit.
 	for left := range 4 {
 		v := check()
@@ -672,10 +737,14 @@ func oracleClaims() map[claim]secStatus {
 				!exists && oracleExists(wildcard) && oracleLacks(wildcard, qtype))
 			out[claim{what: "data", name: name, qtype: qtype}] = truth(ok)
 		}
-		types := oracleZone[name]
+		// The types of the name, or of the wildcard that answers for it.
+		types, answers := oracleZone[name], exists
+		if !silent && !exists {
+			types, answers = oracleZone[wildcard], oracleExists(wildcard)
+		}
 		status := secBogus
 		switch {
-		case silent || !exists || name == "example." || slices.Contains(types, dns.TypeDS):
+		case !answers || name == "example." || slices.Contains(types, dns.TypeDS):
 		case slices.Contains(types, dns.TypeNS):
 			status = secInsecure
 		default:
