@@ -660,7 +660,9 @@ func TestAuditForeignDS(t *testing.T) {
 	ds := b.sec.key.ds(dns.SHA256)
 	ds.Hdr.Name = "other.test."
 	b.test.setDS("sec.test.")
+	zonesMu.Lock()
 	b.test.data["sec.test."] = append(b.test.data["sec.test."], ds)
+	zonesMu.Unlock()
 	if got := b.audit("www.sec.test", dns.TypeA); got.status != secBogus {
 		t.Errorf("a DS of another name: %+v", got)
 	}

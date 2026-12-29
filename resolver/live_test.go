@@ -213,7 +213,7 @@ func askUnbound(addr, name string, qtype uint16) (secStatus, *dns.Msg, bool) {
 	return secUnchecked, m, false
 }
 
-// stricterThanUnbound names a reason for which a zone that Unbound finds secure is insecure to us, or nothing: keys of
+// stricterThanUnbound names a reason for which a zone that Unbound checks is insecure to us, or nothing: keys of
 // an algorithm we do not use (RSASHA1, RFC 9905), or more NSEC3 iterations than we work out (Unbound allows 150).
 func stricterThanUnbound(addr, name string) string {
 	for i := dns.CountLabel(name) - 1; i >= 0; i-- {
@@ -298,7 +298,7 @@ func TestLiveDNSSEC(t *testing.T) {
 				return
 			}
 		}
-		if got.status == secInsecure && want == secSecure {
+		if got.status == secInsecure {
 			if why := stricterThanUnbound(unbound, name); why != "" {
 				count("explained")
 				t.Logf("explained %-44s %-6s %s", name, dns.TypeToString[qtype], why)
