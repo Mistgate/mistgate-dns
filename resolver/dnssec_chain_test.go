@@ -889,6 +889,11 @@ func TestAuditKeyRollover(t *testing.T) {
 	if times(log, "sec.test. DS") != 1 || times(log, "sec.test. DNSKEY") != 1 {
 		t.Errorf("%v", log)
 	}
+	// The zone above has new keys, and a zone not asked about yet is checked with the old ones first.
+	b.test.setKey(newSecKey(t, "test.", dns.ED25519, dns.ZONE|dns.SEP, 2))
+	b.root.setDS("test.", b.test.key.ds(dns.SHA256))
+	b.secure("www.n3.test", dns.TypeA)
+	b.asked()
 	// A zone that is broken stays bogus after one more reading.
 	forge := func(_, m *dns.Msg, _ string) { spoil(m, dns.TypeA) }
 	b.sSec.change(forge)

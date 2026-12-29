@@ -67,6 +67,7 @@ type audit struct {
 	chain   int      // DS and DNSKEY questions left
 	used    []string // names whose part of the chain came from memory
 	refused bool     // memory already knew a zone to be bogus
+	again   bool     // the second reading, after the names in used were forgotten
 }
 
 // step is what one name of the chain, or one answer, says: the verdict so far and where to go on.
@@ -98,6 +99,7 @@ func (r *Resolver) audit(ctx context.Context, name string, qtype uint16) verdict
 	// Keys from memory may be older than a rollover: read them again, once, before calling an answer forged.
 	if out.status == secBogus && len(a.used) > 0 && !a.refused {
 		r.aud.keys.forget(a.used)
+		a.again = true
 		out = a.follow(name, qtype)
 	}
 	switch out.status {
@@ -227,7 +229,9 @@ func (a *audit) zone(at step, c, name string) step {
 	} else {
 		s = a.question(at.zone, c, dns.TypeDS, func(m *dns.Msg) step { return a.cut(at, c, name, m) })
 	}
-	if !s.done && !s.once && s.status != secUnchecked {
+	// Bogus by keys from memory may only mean that the keys are old: the second reading decides.
+	old := s.status == secBogus && len(a.used) > 0 && !a.again
+	if !s.done && !s.once && !old && s.status != secUnchecked {
 		kept := s
 		if kept.zone != c { // no cut: the keys are those of the zone above
 			kept.zone, kept.keys = "", nil
