@@ -153,10 +153,11 @@ A client is whatever name the caller passes; in Mistgate it is a person, with Am
 
 ### Local names
 
-Names that mean something only in a home network, or nowhere, are answered at once with "no such name". The root servers do not hear about `printer.lan`. A name outside this list, such as a bare `printer`, does reach them.
+Names that mean something only in a home network, or nowhere, are answered at once without asking anyone, mostly with "no such name". The root servers do not hear about `printer.lan`. A name outside this list, such as a bare `printer`, does reach them.
 
-- **Always:** `localhost`, `invalid`, `onion`.
+- **Always:** `invalid`, `onion`.
 - **Unless `Upstreams` is set** (a company's own servers may know them): `local`, `lan`, `home`, `home.arpa`, `internal`, `localdomain` and the reverse zones of private and reserved addresses ([RFC 6303](https://www.rfc-editor.org/rfc/rfc6303), [RFC 7793](https://www.rfc-editor.org/rfc/rfc7793)).
+- **`localhost`** and the names below it ([RFC 6761](https://www.rfc-editor.org/rfc/rfc6761)): `127.0.0.1` and `::1`, the person's own device; "no such record" for other types. A public name whose CNAME leads there gets no address from recursion.
 - **`resolver.arpa`** ([RFC 9462](https://www.rfc-editor.org/rfc/rfc9462)): "no such record", because there is no encrypted address to offer.
 
 ## Quick start
@@ -272,7 +273,6 @@ A server in `Fallback` and `Upstreams` is an IP address, never a name. `New` doe
 - **No listener:** no UDP or TCP server, no DNS over HTTPS or TLS for clients.
 - **No encryption to root and zone servers.**
 - **No protection against DNS rebinding:** a public name that points at a private address is answered as it is.
-- **`localhost` is "no such name"**, not `127.0.0.1` as RFC 6761 suggests. Systems normally answer it themselves.
 - **ANY queries** get a short stub ([RFC 8482](https://www.rfc-editor.org/rfc/rfc8482)), and zone transfers are not supported.
 - **No zones of your own** and no fixed answers for chosen names, apart from blocking.
 - **The cache is lost** on a restart.
