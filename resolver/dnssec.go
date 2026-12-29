@@ -48,7 +48,7 @@ func bogus(r bogusReason) verdict { return verdict{status: secBogus, reason: r} 
 // The limits of one lookup. Without them a zone with many keys of one tag and many signatures costs seconds of CPU
 // (KeyTrap, CVE-2023-50387). Past a limit the answer is "unchecked": we did not see enough to call it forged.
 const (
-	maxSigChecks   = 32 // signature checks of one lookup
+	maxSigChecks   = 32 // signature checks of one lookup; a large set counts for more, see check
 	maxSetChecks   = 8  // of them for one record set
 	maxDSFailures  = 4  // DS digests that do not match the key with their tag
 	maxZoneRecords = 32 // DS or DNSKEY records of a zone, and signatures of one set
@@ -83,7 +83,7 @@ func rootAnchors() []dns.RR {
 type validation struct {
 	ctx  context.Context
 	now  uint32 // seconds, as signature times are written
-	left int    // signature checks
+	left int    // of maxSigChecks
 }
 
 func newValidation(ctx context.Context, now time.Time) *validation {
@@ -107,12 +107,12 @@ func (v *validation) dnskeys(zone string, ds, set []dns.RR, sigs []*dns.RRSIG) v
 	if len(own) == 0 {
 		return bogus(bogusNoKey)
 	}
+	ttl := own[0].Hdr.Ttl
+	for _, d := range own {
+		ttl = min(ttl, d.Hdr.Ttl)
+	}
 	usable := usableDS(own)
 	if len(usable) == 0 {
-		ttl := own[0].Hdr.Ttl
-		for _, d := range own {
-			ttl = min(ttl, d.Hdr.Ttl)
-		}
 		return verdict{status: secInsecure, ttl: ttl} // the DS set alone decides this
 	}
 	if len(set) > maxZoneRecords {
@@ -146,6 +146,7 @@ keys:
 	out := bogus(bogusNoKey)
 	if len(named) > 0 {
 		out = v.rrset(zone, named, set, sigs)
+		out.ttl = min(out.ttl, ttl) // a key that the parent has replaced is not believed for longer than its DS
 	}
 	if cut && out.status == secBogus {
 		return verdict{} // a key we did not look at might have done
@@ -175,12 +176,15 @@ func (v *validation) rrset(zone string, keys, set []dns.RR, sigs []*dns.RRSIG) v
 	if !dns.IsSubDomain(zone, owner) {
 		return bogus(bogusNoSig)
 	}
-	var signing []*dns.DNSKEY
-	var tags []uint16
+	type signer struct {
+		key    *dns.DNSKEY
+		tag    uint16
+		usable bool
+	}
+	var signing []signer // each key is looked at once, however many signatures name it
 	for _, rr := range keys {
 		if k, ok := rr.(*dns.DNSKEY); ok && zoneKey(k, zone) {
-			signing = append(signing, k)
-			tags = append(tags, k.KeyTag())
+			signing = append(signing, signer{k, k.KeyTag(), usableKey(k)})
 		}
 	}
 	labels := dns.CountLabel(owner)
@@ -203,23 +207,24 @@ func (v *validation) rrset(zone string, keys, set []dns.RR, sigs []*dns.RRSIG) v
 			reason = max(reason, bogusExpired)
 			continue
 		}
-		if wrongLength(sig) {
-			reason = bogusSignature
-			continue
-		}
 		reason = max(reason, bogusNoKey)
-		for i, k := range signing {
-			if tags[i] != sig.KeyTag || k.Algorithm != sig.Algorithm {
+		short := wrongLength(sig)
+		for _, k := range signing {
+			if k.tag != sig.KeyTag || k.key.Algorithm != sig.Algorithm {
 				continue
 			}
-			if !usableKey(k) {
+			if !k.usable {
 				unusable = true
+				continue
+			}
+			if short {
+				reason = bogusSignature
 				continue
 			}
 			if checks == maxSetChecks {
 				return verdict{}
 			}
-			good, done := v.check(sig, k, set)
+			good, done := v.check(sig, k.key, set, size)
 			if !done {
 				return verdict{}
 			}
@@ -235,15 +240,17 @@ func (v *validation) rrset(zone string, keys, set []dns.RR, sigs []*dns.RRSIG) v
 			return verdict{status: secSecure, ttl: ttl}
 		}
 	}
-	// A key we do not use may well have signed, unless a key we do use says the records were changed.
-	if unusable && reason != bogusSignature {
+	// A key we do not use may well have signed. A failed check beside it says nothing: tags collide.
+	if unusable {
 		return verdict{}
 	}
 	return bogus(reason)
 }
 
-// check makes one signature check, if the lookup may still make one. done is false if it was not made.
-func (v *validation) check(sig *dns.RRSIG, k *dns.DNSKEY, set []dns.RR) (good, done bool) {
+// check makes one signature check, if the lookup may still make one. done is false if it was not made. miekg/dns packs and
+// sorts the set anew for each check, which for a large set costs far more than the mathematics: every 4 KB of size count
+// as one more check.
+func (v *validation) check(sig *dns.RRSIG, k *dns.DNSKEY, set []dns.RR, size int) (good, done bool) {
 	if v.left <= 0 || v.ctx.Err() != nil {
 		return false, false
 	}
@@ -253,7 +260,7 @@ func (v *validation) check(sig *dns.RRSIG, k *dns.DNSKEY, set []dns.RR) (good, d
 		return false, false
 	}
 	defer func() { <-sigSlots }()
-	v.left--
+	v.left -= 1 + size/4096
 	return verifySig(sig, k, set) == nil, true
 }
 
@@ -317,7 +324,7 @@ func usableDS(all []*dns.DS) []*dns.DS {
 
 // usableKey reports a key whose signatures we check. Go refuses RSA keys under 1024 bits and exponents over 31 bits,
 // miekg/dns moduli over 4096 bits (RFC 3110 has the layout). Other resolvers accept some of these, so their signatures
-// are not forgeries to us, only unchecked. A key that is merely broken stays usable and fails its check.
+// are not forgeries to us, only unchecked. So with leading zeros, which RFC 3110 forbids. A key that is merely broken stays usable and fails its check.
 func usableKey(k *dns.DNSKEY) bool {
 	if !usableAlgorithm(k.Algorithm) {
 		return false
@@ -335,6 +342,9 @@ func usableKey(k *dns.DNSKEY) bool {
 	}
 	if off+size > len(b) {
 		return true
+	}
+	if size > 0 && b[off] == 0 || off+size < len(b) && b[off+size] == 0 {
+		return false
 	}
 	exponent, modulus := new(big.Int).SetBytes(b[off:off+size]), new(big.Int).SetBytes(b[off+size:])
 	return exponent.BitLen() <= 31 && modulus.BitLen() >= 1024 && modulus.BitLen() <= 4096

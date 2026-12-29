@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"encoding/base64"
@@ -556,6 +557,10 @@ func TestResultTTL(t *testing.T) {
 			t.Errorf("%s: ttl %d, want %d", name, got.ttl, c.want)
 		}
 	}
+	z.ds[0].Header().Ttl = 60 // the parent may name another key by then
+	if got := check().dnskeys("example.", z.ds, z.keys, z.keySigs); got.status != secSecure || got.ttl != 60 {
+		t.Errorf("DS: %+v", got)
+	}
 }
 
 // GHSA-vrv5-968r-5ggm: records from a wildcard are not secure without a proof that no closer name exists.
@@ -604,8 +609,8 @@ func TestKeysWeDoNotUse(t *testing.T) {
 		t.Error("a SHA-1 signature was checked")
 	}
 	broken := tamper(t, z.dataSigs[0], 5)
-	want(t, "SHA-1 beside a broken signature", check().rrset("example.", keys, z.data, sigsOf(sig, broken)), secBogus,
-		bogusSignature)
+	want(t, "SHA-1 beside a broken signature", check().rrset("example.", keys, z.data, sigsOf(sig, broken)), secUnchecked,
+		bogusNone)
 	both := sigsOf(sig, z.dataSigs[0])
 	want(t, "SHA-1 beside a good one", check().rrset("example.", keys, z.data, both), secSecure, bogusNone)
 
@@ -644,16 +649,18 @@ func TestUsableRSAKey(t *testing.T) {
 		key  *dns.DNSKEY
 		want bool
 	}{
-		"2048":                  {rsaKey(f4, 2048, false), true},
-		"1024":                  {rsaKey(f4, 1024, false), true},
-		"1023":                  {rsaKey(f4, 1023, false), false},
-		"512":                   {rsaKey(f4, 512, false), false},
-		"4096":                  {rsaKey(f4, 4096, false), true},
-		"4097":                  {rsaKey(f4, 4097, false), false},
-		"exponent of 31 bits":   {rsaKey([]byte{0x7f, 0xff, 0xff, 0xff}, 2048, false), true},
-		"exponent of 32 bits":   {rsaKey([]byte{0x80, 0, 0, 1}, 2048, false), false},
-		"exponent of 33 bits":   {rsaKey([]byte{1, 0, 0, 0, 1}, 2048, false), false},
-		"long form of a length": {rsaKey(f4, 2048, true), true},
+		"2048":                   {rsaKey(f4, 2048, false), true},
+		"1024":                   {rsaKey(f4, 1024, false), true},
+		"1023":                   {rsaKey(f4, 1023, false), false},
+		"512":                    {rsaKey(f4, 512, false), false},
+		"4096":                   {rsaKey(f4, 4096, false), true},
+		"4097":                   {rsaKey(f4, 4097, false), false},
+		"exponent of 31 bits":    {rsaKey([]byte{0x7f, 0xff, 0xff, 0xff}, 2048, false), true},
+		"exponent of 32 bits":    {rsaKey([]byte{0x80, 0, 0, 1}, 2048, false), false},
+		"exponent of 33 bits":    {rsaKey([]byte{1, 0, 0, 0, 1}, 2048, false), false},
+		"long form of a length":  {rsaKey(f4, 2048, true), true},
+		"leading zero, exponent": {rsaKey([]byte{0, 1, 0, 1}, 2048, false), false},
+		"leading zero, modulus":  {&dns.DNSKEY{Algorithm: dns.RSASHA256, PublicKey: base64.StdEncoding.EncodeToString(append([]byte{1, 3, 0}, bytes.Repeat([]byte{9}, 255)...))}, false},
 		// Broken keys stay usable: their signatures fail, and that is "forged".
 		"empty":                  {&dns.DNSKEY{Algorithm: dns.RSASHA256}, true},
 		"not base64":             {&dns.DNSKEY{Algorithm: dns.RSASHA256, PublicKey: "*"}, true},
@@ -663,6 +670,124 @@ func TestUsableRSAKey(t *testing.T) {
 		if got := usableKey(c.key); got != c.want {
 			t.Errorf("%s: %v", name, got)
 		}
+	}
+}
+
+// rsaJunk returns an RSA key with the given tag that signed nothing.
+func rsaJunk(t testing.TB, tag uint16, id, size int) *dns.DNSKEY {
+	t.Helper()
+	b := append([]byte{3, 1, 0, 1}, bytes.Repeat([]byte{0xc1, byte(id)}, size/2)...)
+	at := (len(b) - 3) &^ 1
+	k := &dns.DNSKEY{Hdr: dns.RR_Header{Name: "example.", Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
+		Flags: dns.ZONE, Protocol: 3, Algorithm: dns.RSASHA256}
+	binary.BigEndian.PutUint16(b[at:], 0)
+	k.PublicKey = base64.StdEncoding.EncodeToString(b)
+	base := k.KeyTag()
+	for d := -2; d <= 2; d++ {
+		binary.BigEndian.PutUint16(b[at:], tag-base+uint16(d))
+		k.PublicKey = base64.StdEncoding.EncodeToString(b)
+		if k.KeyTag() == tag {
+			return k
+		}
+	}
+	t.Fatal("no key with the tag")
+	return nil
+}
+
+// A key we do not use and one we do may share a tag. The failure of the second says nothing about a signature of the first.
+func TestUnusedKeyWithACollidingTag(t *testing.T) {
+	good := newSecKey(t, "example.", dns.RSASHA256, dns.ZONE)
+	data := rrs(t, "www.example. 300 IN A 192.0.2.1")
+	sig := good.sign(t, data)
+	tag := good.rr.KeyTag()
+	short, long := rsaJunk(t, tag, 1, 64), rsaJunk(t, tag, 2, 256)
+	want(t, "both", check().rrset("example.", setOf(short, long), data, sigsOf(sig)), secUnchecked, bogusNone)
+	want(t, "the usable one alone", check().rrset("example.", setOf(long), data, sigsOf(sig)), secBogus, bogusSignature)
+	want(t, "the good one after it", check().rrset("example.", setOf(short, good.rr), data, sigsOf(sig)), secSecure, bogusNone)
+	stray := dns.Copy(sig).(*dns.RRSIG)
+	stray.Algorithm, stray.KeyTag, stray.Signature = dns.ECDSAP256SHA256, 1, "AAAA"
+	want(t, "beside a short signature of no key", check().rrset("example.", setOf(short), data, sigsOf(sig, stray)), secUnchecked, bogusNone)
+	want(t, "a short signature of no key", check().rrset("example.", setOf(long), data, sigsOf(stray)), secBogus, bogusNoKey)
+}
+
+// The root from 2027-01-11: the old key is revoked and signs next to the new one.
+func TestRevokedKeyBesideALiveOne(t *testing.T) {
+	live, old := newSecKey(t, ".", dns.RSASHA256, 257), newSecKey(t, ".", dns.RSASHA256, 257, 5)
+	revoked := secKey{dns.Copy(old.rr).(*dns.DNSKEY), old.priv}
+	revoked.rr.Flags |= dns.REVOKE
+	set, ds := setOf(revoked.rr, live.rr), setOf(old.ds(dns.SHA256), live.ds(dns.SHA256))
+	want(t, "both", check().dnskeys(".", ds, set, sigsOf(revoked.sign(t, set), live.sign(t, set))), secSecure, bogusNone)
+	want(t, "only the revoked one", check().dnskeys(".", ds, set, sigsOf(revoked.sign(t, set))), secBogus, bogusNoKey)
+}
+
+func TestAlgorithmRollover(t *testing.T) {
+	a, b := newSecKey(t, "example.", dns.RSASHA256, 257), newSecKey(t, "example.", dns.ECDSAP256SHA256, 257)
+	set := setOf(a.rr)
+	want(t, "the DS of the new key first", check().dnskeys("example.", setOf(b.ds(2), a.ds(2)), set, sigsOf(a.sign(t, set))), secSecure, bogusNone)
+	set = setOf(a.rr, b.rr)
+	n := countChecks(t)
+	broken := tamper(t, a.sign(t, set), 9)
+	want(t, "two digests of one key", check().dnskeys("example.", setOf(a.ds(2), a.ds(4)), set, sigsOf(broken)), secBogus, bogusSignature)
+	if n.Load() != 1 {
+		t.Errorf("%d checks of one signature by one key", n.Load())
+	}
+	want(t, "both sign, twice the same record", check().dnskeys("EXAMPLE.", setOf(a.ds(2)), append(set, set...), sigsOf(b.sign(t, set), a.sign(t, set))), secSecure, bogusNone)
+}
+
+// Records come from a packet with compressed names, and the letters of names inside them are lowered to sign.
+func TestSetsFromAPacket(t *testing.T) {
+	z := newSecZone(t, "example.", dns.ED25519)
+	for _, r := range [][]string{
+		{"example. 300 IN NS NS1.Example.", "example. 300 IN NS ns2.EXAMPLE."},
+		{"example. 300 IN MX 10 Mail.Example.", "example. 300 IN MX 9 mail.example."},
+		{"example. 300 IN SOA NS1.Example. Host.Example. 1 2 3 4 5"},
+		{"a.example. 300 IN CNAME WWW.Example."},
+		{"a.example. 300 IN DNAME WWW.Example."},
+		{"a.example. 300 IN SRV 1 2 3 WWW.Example."},
+		{"a.example. 300 IN NSEC B.Example. A NS RRSIG NSEC TYPE1234"},
+		{"abcd.example. 300 IN NSEC3 1 0 0 - 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A RRSIG"},
+		{`a.example. 300 IN TXT "" "a\\b\"c" "\000\255"`},
+		{`a.example. 300 IN HTTPS 1 . alpn="h3,h2" ipv4hint=192.0.2.1 ipv6hint=2001:db8::1`},
+		{`a.example. 300 IN TYPE65000 \# 4 01020304`},
+		{`\000a.b\.c.example. 300 IN A 192.0.2.1`},
+	} {
+		set := rrs(t, r...)
+		m := &dns.Msg{Compress: true, Answer: append(slices.Clone(set), z.zsk.sign(t, set))}
+		b, err := m.Pack()
+		if err != nil {
+			t.Fatal(r, err)
+		}
+		var got dns.Msg
+		if err := got.Unpack(b); err != nil {
+			t.Fatal(r, err)
+		}
+		last := len(got.Answer) - 1
+		want(t, r[0], check().rrset("example.", z.keys, got.Answer[:last], sigsOf(got.Answer[last].(*dns.RRSIG))), secSecure, bogusNone)
+	}
+}
+
+// Large sets use up the lookup sooner: their checks cost more.
+func TestLargeSetsCountForMore(t *testing.T) {
+	z := newSecZone(t, "example.", dns.ED25519)
+	var set []dns.RR
+	for i := range 100 {
+		set = append(set, rrs(t, fmt.Sprintf(`www.example. 300 IN TXT "%s%d"`, strings.Repeat("x", 200), i))...)
+	}
+	good := z.zsk.sign(t, set)
+	n := countChecks(t)
+	v := check()
+	want(t, "good", v.rrset("example.", z.keys, set, sigsOf(good)), secSecure, bogusNone)
+	if v.left > maxSigChecks-5 {
+		t.Errorf("%d left after a set of 20 KB", v.left)
+	}
+	var bad []*dns.RRSIG
+	for i := range maxSetChecks {
+		bad = append(bad, tamper(t, good, i))
+	}
+	n.Store(0)
+	want(t, "bad", check().rrset("example.", z.keys, set, bad), secUnchecked, bogusNone)
+	if n.Load() > 6 {
+		t.Errorf("%d checks of a set of 20 KB", n.Load())
 	}
 }
 
@@ -808,6 +933,7 @@ func TestInputLimits(t *testing.T) {
 		"signatures":       check().rrset("example.", z.keys, z.data, sigs),
 		"keys":             check().rrset("example.", many(maxZoneRecords+1, z.zsk.rr), z.data, z.dataSigs),
 		"DS records":       check().dnskeys("example.", many(maxZoneRecords+1, z.ds[0]), z.keys, z.keySigs),
+		"strange DNSKEYs":  check().dnskeys("example.", z.ds, many(maxZoneRecords+1, junkKey(t, "example.", 1, 1)), z.keySigs),
 		"DNSKEY records":   check().dnskeys("example.", z.ds, many(maxZoneRecords+1, z.ksk.rr), z.keySigs),
 		"no records":       check().rrset("example.", z.keys, nil, z.dataSigs),
 		"no records, keys": check().dnskeys("example.", z.ds, nil, z.keySigs),
