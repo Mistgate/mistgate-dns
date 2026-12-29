@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
 	"os"
 	"strings"
@@ -34,6 +35,7 @@ func TestLiveRecursion(t *testing.T) {
 		{"cloudflare.com", dns.TypeMX, dns.RcodeSuccess},
 		{"www.wikipedia.org", dns.TypeA, dns.RcodeSuccess},
 		{"yandex.ru", dns.TypeA, dns.RcodeSuccess},
+		{"cloudflare.com", dns.TypeDS, dns.RcodeSuccess}, // its servers are known by now, the DS is at com
 		{"this-name-does-not-exist-zz9.example.com", dns.TypeA, dns.RcodeNameError},
 	}
 	for _, c := range cases {
@@ -54,6 +56,25 @@ func TestLiveRecursion(t *testing.T) {
 		}
 	}
 	t.Logf("%+v", r.Stats())
+}
+
+// The certificates of the public servers name their IPv6 addresses too, so HTTPS to those can be checked. CI has no IPv6:
+// the certificate is read over IPv4.
+func TestLiveCertificatesNameIPv6(t *testing.T) {
+	if os.Getenv("RESOLVER_LIVE") == "" {
+		t.Skip("set RESOLVER_LIVE=1 on a clean network")
+	}
+	for v4, v6 := range map[string]string{"9.9.9.9": "2620:fe::fe", "1.1.1.1": "2606:4700:4700::1111"} {
+		c, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", v4+":443", nil)
+		if err != nil {
+			t.Error(v4, err)
+			continue
+		}
+		if err := c.ConnectionState().PeerCertificates[0].VerifyHostname(v6); err != nil {
+			t.Error(v4, err)
+		}
+		c.Close()
+	}
 }
 
 // TestLiveRecursionPopularNames says how often popular names need TCP or the fallback, and who answers a forwarder check.

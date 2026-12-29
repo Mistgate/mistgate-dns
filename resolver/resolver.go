@@ -944,8 +944,7 @@ func (r *Resolver) secondOpinion(ctx context.Context, q, m *dns.Msg) *dns.Msg {
 	defer cancel()
 	var candidates []string
 	for _, up := range r.opts.Fallback {
-		_, port, err := net.SplitHostPort(up)
-		if (strings.HasPrefix(up, "https://") || err == nil && port == "853") && !r.isDead(up) {
+		if encrypted(up) && !r.isDead(up) {
 			candidates = append(candidates, up)
 		}
 	}
@@ -1030,7 +1029,17 @@ func (r *Resolver) forwardWithin(ctx context.Context, left int, up string, q *dn
 		ctx, cancel = context.WithTimeout(ctx, time.Until(d)/time.Duration(left))
 		defer cancel()
 	}
-	return r.forward(ctx, up, q)
+	m, err := r.forward(ctx, up, q)
+	if m != nil && !encrypted(up) {
+		m.AuthenticatedData = false // anyone on the way could have set it
+	}
+	return m, err
+}
+
+// encrypted says whether up is asked over HTTPS or TLS.
+func encrypted(up string) bool {
+	_, port, err := net.SplitHostPort(up)
+	return strings.HasPrefix(up, "https://") || err == nil && port == "853"
 }
 func (r *Resolver) forward(ctx context.Context, up string, q *dns.Msg) (*dns.Msg, error) {
 	if strings.HasPrefix(up, "https://") {

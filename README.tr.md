@@ -269,7 +269,7 @@ Bilmekte fayda var:
 
 **Kodda olmayanlar:**
 
-- **DNSSEC doğrulanmaz.** Özyineleme imzaları da istemez; bu yüzden kendisi doğrulayan bir istemci ondan imza alamaz. `Upstreams` ya da `Fallback` içindeki bir sunucunun "doğrulandı" bayrağı denetlenmeden aktarılır.
+- **DNSSEC doğrulanmaz.** Özyineleme imzaları da istemez; bu yüzden kendisi doğrulayan bir istemci ondan imza alamaz. `Upstreams` ya da `Fallback` içindeki bir sunucunun "doğrulandı" bayrağı yalnızca sunucuya HTTPS ya da TLS ile sorulduysa aktarılır ve denetlenmez.
 - **Dinleyici yok:** UDP ya da TCP sunucusu yok, istemciler için DNS over HTTPS ya da TLS de yok.
 - **Kök ve bölge sunucularına giden trafikte şifreleme yok.**
 - **DNS rebinding'e karşı koruma yok:** özel bir adrese işaret eden herkese açık bir ad olduğu gibi yanıtlanır.

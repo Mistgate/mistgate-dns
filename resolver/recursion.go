@@ -279,7 +279,16 @@ func (w *walker) resolve(name string, qtype, qclass uint16, depth int) (*dns.Msg
 // iterate walks referrals from the closest cached zone until an answer or a
 // negative response appears.
 func (w *walker) iterate(name string, qtype, qclass uint16, depth int) (*dns.Msg, error) {
-	zone, servers := w.start(name)
+	from := name
+	if qtype == dns.TypeDS {
+		// The DS of a zone is kept by its parent (RFC 4035 section 3.1.4.1); the zone's own servers say that there is none.
+		if i, end := dns.NextLabel(name, 0); !end {
+			from = name[i:]
+		} else {
+			from = "."
+		}
+	}
+	zone, servers := w.start(from)
 	for step := 0; step < maxReferrals; step++ {
 		resp, err := w.lookup(zone, servers, name, qtype, qclass)
 		if err != nil {
@@ -292,6 +301,15 @@ func (w *walker) iterate(name string, qtype, qclass uint16, depth int) (*dns.Msg
 		default:
 			return nil, fmt.Errorf("upstream rcode %d", resp.Rcode)
 		}
+		ns, child := referral(resp, zone, name)
+		if qtype == dns.TypeDS && strings.EqualFold(child, dns.Fqdn(name)) {
+			// The parent sends us to the zone itself, whose servers do not know. A DS may come along; its absence proves
+			// nothing without the SOA of the parent, so that is no answer.
+			resp.Answer, ns = append(resp.Answer, resp.Ns...), nil
+			if !hasQType(resp.Answer, name, qtype) && len(soaRecords(resp.Ns, zone, from)) == 0 {
+				return nil, errors.New("the parent zone does not answer about DS")
+			}
+		}
 		if ans := authoritative(resp.Answer, name, zone, qtype); len(ans) > 0 {
 			return &dns.Msg{
 				MsgHdr: dns.MsgHdr{Response: true, Rcode: dns.RcodeSuccess},
@@ -299,7 +317,7 @@ func (w *walker) iterate(name string, qtype, qclass uint16, depth int) (*dns.Msg
 				Ns:     soaRecords(resp.Ns, zone, name),
 			}, nil
 		}
-		if ns, child := referral(resp, zone, name); len(ns) > 0 {
+		if len(ns) > 0 {
 			next, err := w.delegate(zone, child, ns, resp, depth)
 			if err != nil {
 				return nil, err
