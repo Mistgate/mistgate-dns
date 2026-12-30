@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"runtime"
 	"slices"
@@ -31,7 +36,8 @@ type secKey struct {
 
 var secKeys sync.Map // generated once: RSA keys are slow to make
 
-// newSecKey returns a key of zone. id tells keys of the same kind apart.
+// newSecKey returns a key of zone. id tells keys of the same kind apart. All but RSA keys are made from their name: fuzzing
+// runs in several processes, and a message signed in one has to be right in the others.
 func newSecKey(t testing.TB, zone string, alg uint8, flags uint16, id ...int) secKey {
 	t.Helper()
 	bits := map[uint8]int{dns.RSASHA1: 2048, dns.RSASHA256: 2048, dns.RSASHA512: 2048, dns.ECDSAP256SHA256: 256,
@@ -45,13 +51,44 @@ func newSecKey(t testing.TB, zone string, alg uint8, flags uint16, id ...int) se
 	}
 	rr := &dns.DNSKEY{Hdr: dns.RR_Header{Name: zone, Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
 		Flags: flags, Protocol: 3, Algorithm: alg}
-	priv, err := rr.Generate(bits)
-	if err != nil {
-		t.Fatal(err)
+	k := secKey{rr: rr}
+	seed := sha512.Sum512([]byte(name))
+	switch alg {
+	case dns.ED25519:
+		priv := ed25519.NewKeyFromSeed(seed[:ed25519.SeedSize])
+		rr.PublicKey = base64.StdEncoding.EncodeToString(priv.Public().(ed25519.PublicKey))
+		k.priv = priv
+	case dns.ECDSAP256SHA256, dns.ECDSAP384SHA384:
+		curve := elliptic.P256()
+		if alg == dns.ECDSAP384SHA384 {
+			curve = elliptic.P384()
+		}
+		priv, err := ecdsa.ParseRawPrivateKey(curve, seed[:bits/8])
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub, err := priv.PublicKey.Bytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rr.PublicKey = base64.StdEncoding.EncodeToString(pub[1:]) // without the mark of an uncompressed point
+		k.priv = steadySigner{priv}
+	default:
+		priv, err := rr.Generate(bits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k.priv = priv.(crypto.Signer)
 	}
-	k := secKey{rr, priv.(crypto.Signer)}
 	secKeys.Store(name, k)
 	return k
+}
+
+// steadySigner makes the same ECDSA signature of the same data each time (RFC 6979).
+type steadySigner struct{ *ecdsa.PrivateKey }
+
+func (s steadySigner) Sign(_ io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	return s.PrivateKey.Sign(nil, digest, opts)
 }
 
 // sign signs set; edit changes the fields of the signature before it is made.
@@ -1029,6 +1066,21 @@ func secSigned(t testing.TB, s *dns.RRSIG) string {
 		dns.CanonicalName(s.Hdr.Name), dns.CanonicalName(s.SignerName), b)
 }
 
+// The processes of a fuzz run share nothing but the messages: with other keys in each, no signature would ever fit there,
+// and the fuzz tests would find nothing.
+func TestSignaturesAreTheSameInEveryProcess(t *testing.T) {
+	set := rrs(t, "www.example. 300 IN A 192.0.2.1")
+	for alg, want := range map[uint8]string{
+		dns.ED25519:         "gOvy3VS51ikXEPuO",
+		dns.ECDSAP256SHA256: "yAVnSWwmaUwtnr1V",
+		dns.ECDSAP384SHA384: "rkp+qEItdxlHizVG",
+	} {
+		if got := newSecKey(t, "example.", alg, dns.ZONE).sign(t, set).Signature; !strings.HasPrefix(got, want) {
+			t.Errorf("algorithm %d: signature %s, want %s...", alg, got, want)
+		}
+	}
+}
+
 // Whatever is done to a signed answer, only what was signed is secure.
 func FuzzSignedSet(f *testing.F) {
 	var keys []dns.RR
@@ -1045,6 +1097,9 @@ func FuzzSignedSet(f *testing.F) {
 	}
 	var zones []*secZone
 	for _, alg := range secAlgorithms {
+		if alg == dns.RSASHA256 || alg == dns.RSASHA512 {
+			continue // every process has RSA keys of its own
+		}
 		z := newSecZone(f, "example.", alg)
 		zones = append(zones, z)
 		keys = append(keys, z.zsk.rr)
