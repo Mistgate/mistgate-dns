@@ -603,6 +603,7 @@ func (k *keyMemory) get(ctx context.Context, name string) (s step, ok bool, done
 
 // put remembers s for as long as its records and signatures allow, a day at most; a bogus zone, or a root whose key we do
 // not know, for a minute.
+// The keys of the zone above do not shorten it: a verified set lives by its own TTL and signature (RFC 4035 5.3.3).
 func (k *keyMemory) put(name string, s step) {
 	life := min(time.Duration(s.ttl)*time.Second, keepKeys)
 	if s.status == secBogus || s.why == whyRootKey {
