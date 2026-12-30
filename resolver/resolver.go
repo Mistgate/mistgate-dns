@@ -35,8 +35,8 @@ type Options struct {
 
 	NoRecursion bool // never ask the root: without Upstreams every query goes to Fallback
 
-	// AuditDNSSEC checks one in this many lookups that recursion answered for a client, in the background, and counts the
-	// DNSSEC verdict; answers are not changed. 0 = no checks.
+	// AuditDNSSEC checks one in this many lookups that recursion answered for a client, but at most 5 a second and 2 at
+	// once, in the background, and counts the DNSSEC verdict; answers are not changed. 0 = no checks.
 	AuditDNSSEC int
 
 	labPort func(netip.Addr) uint16 // test-only: port for a loopback lab address
@@ -48,7 +48,7 @@ type Counters struct {
 	Blocked                                                                                                              uint64 // answers of ExchangeBlocking that a list replaced
 	Forged                                                                                                               uint64 // lookups where an encrypted fallback knew a name that recursion said did not exist without SOA
 
-	// What the checks of AuditDNSSEC found. A check that ends adds one to one of these.
+	// What the checks of AuditDNSSEC found. A check adds one to one of these, unless there was nothing to check.
 	DNSSECSecure, DNSSECInsecure uint64 // signed and right; unsigned
 	// Wrong: signatures missing; no key or signature that fits; out of their time; no proof that there is nothing.
 	DNSSECNoSignature, DNSSECBadSignature, DNSSECExpired, DNSSECNoProof uint64

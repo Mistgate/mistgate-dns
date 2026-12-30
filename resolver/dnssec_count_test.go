@@ -150,12 +150,11 @@ func TestCountingSilentSignatureServers(t *testing.T) {
 	opts := b.l.options(root)
 	opts.AuditDNSSEC = 1
 	b.r = New(opts)
-	start := time.Now()
 	if !hasA(ask(t, b.r, "www.sec.test"), "www.sec.test", "192.0.2.1") {
 		t.Fatal("no address")
 	}
-	if took := time.Since(start); took > time.Second {
-		t.Errorf("the answer took %v", took)
+	if running(b.r) != 1 { // it takes seconds to give up
+		t.Error("the answer waited for the check")
 	}
 	idle(t, b.r)
 	if c := b.r.Stats(); c.DNSSECUnchecked != 1 || verdicts(b.r) != 1 || c.SERVFAIL != 0 {
@@ -164,16 +163,16 @@ func TestCountingSilentSignatureServers(t *testing.T) {
 }
 
 func TestCountingEveryNth(t *testing.T) {
-	b := countingLab(t, 5)
+	b := countingLab(t, 4) // with the signatures counted, every second lookup would be checked
 	for i := 1; i <= 23; i++ {
 		resolve(t, b.r, nth(i), dns.TypeRRSIG) // signatures are not checked and take no turn
 		ask(t, b.r, nth(i))
 		idle(t, b.r)
-		if got := verdicts(b.r); got != uint64(i/5) {
+		if got := verdicts(b.r); got != uint64(i/4) {
 			t.Fatalf("%d checks after %d lookups", got, i)
 		}
 	}
-	if c := b.r.Stats(); c.DNSSECSecure != 4 || c.Recursions != 46 {
+	if c := b.r.Stats(); c.DNSSECSecure != 5 || c.Recursions != 46 {
 		t.Errorf("%+v", c)
 	}
 }
@@ -306,6 +305,12 @@ func TestCountingWhichLookups(t *testing.T) {
 	check("a local name", b.r, 0, func() { ask(t, b.r, "localhost") })
 	check("a name that does not exist", b.r, 1, func() { ask(t, b.r, "nope.sec.test") })
 	check("RRSIG", b.r, 0, func() { resolve(t, b.r, "www.sec.test", dns.TypeRRSIG) })
+	check("another class", b.r, 0, func() {
+		q := new(dns.Msg)
+		q.SetQuestion("mx.sec.test.", dns.TypeA)
+		q.Question[0].Qclass = dns.ClassCHAOS
+		b.r.Exchange(context.Background(), pack(q), "client")
+	})
 	check("the program's own lookup", b.r, 0, func() {
 		if _, err := b.r.LookupIP(context.Background(), "www.n3.test"); err != nil {
 			t.Error(err)
