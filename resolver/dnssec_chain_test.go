@@ -1280,11 +1280,16 @@ func TestAuditReasons(t *testing.T) {
 	// Ended while a server is asked. Not by a deadline: that one is the connection's too, and either may be noticed first.
 	ctx, cancel = context.WithCancel(context.Background())
 	defer cancel()
-	ended := func(q, m *dns.Msg, network string) { cancel(); silent(q, m, network) }
-	b.sSec.change(ended)
-	b.sSec2.change(ended)
-	if got := b.r.audit(ctx, "www.sec.test", dns.TypeA); got.status != secUnchecked || got.why != whyTime {
-		t.Errorf("cancelled on the way: %+v", got)
+	asked := 0
+	r := b.resolver(func(o *Options) {
+		o.Dial = func(context.Context, string, string) (net.Conn, error) {
+			asked++
+			cancel()
+			return nil, errors.New("no connection")
+		}
+	})
+	if got := r.audit(ctx, "www.sec.test", dns.TypeA); got.status != secUnchecked || got.why != whyTime || asked != 1 {
+		t.Errorf("cancelled on the way: %+v, %d servers asked", got, asked)
 	}
 }
 
