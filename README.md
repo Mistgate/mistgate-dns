@@ -23,7 +23,7 @@
 
 Young, and before v1: the API may change with any version.
 
-- **In Mistgate releases:** no released version gives it to people yet. It is part of the node agent since v0.2.4-dev.2, switched off and without a switch in the panel. The switch is planned for v0.2.4-dev.3.
+- **In Mistgate releases:** only the trial builds have it, since v0.2.4-dev.3. It is off on every node until the owner of the panel switches it on. Stable releases, up to v0.2.4, do not have it.
 - **Checked:** automated tests on every change, and lookups of real names from a GitHub runner. See [Tests](#tests).
 - **Not checked:** see [What it does not do](#what-it-does-not-do). There has been no independent security review.
 
@@ -325,11 +325,11 @@ In the same run 11 other queries took from 20 ms to 1.06 s the first time and un
 
 ## In Mistgate
 
-**Not released yet.** This is how the code on Mistgate's `main` branch uses it. The owner of a panel will switch it on for each node.
+**Only in trial builds so far.** This is how the node agent uses it. The owner of a panel switches it on for each node.
 
 - **Where it answers:** `192.0.2.53` inside the VPN tunnel, and `192.0.2.54` for those who also want ads blocked. Until the node has received its list, the second one blocks nothing. These addresses are reserved for documentation and lead nowhere on the internet.
 - **Who gets it:** only people whose DNS preset hands out that address.
-- **Fallback servers:** Quad9 and Cloudflare over HTTPS, then the DNS of the server itself. That last one is asked in the clear and may forge answers.
+- **Fallback servers:** Quad9 and Cloudflare over HTTPS, then the same two in the clear, then the DNS of the server itself. That last one is asked in the clear too and may forge answers.
 - **DNS servers set for the node in the panel** replace recursion and the fallback servers (`Upstreams`): they get every query the node does not answer itself. They are asked in the clear, unless the address has port 853 (DNS over TLS).
 - **Switched off later:** if the resolver's address may already be in people's subscriptions, the node goes on answering, but blocks nothing and only forwards. Names then go to the servers set in the panel or, if there are none, to Quad9 and Cloudflare: over HTTPS, and in the clear if that does not work. The server's own DNS comes last, always in the clear.
 - **Cache:** 1/32 of the server's memory, from 8 to 64 MiB.
