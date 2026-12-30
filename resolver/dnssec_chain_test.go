@@ -938,7 +938,7 @@ func TestAuditBorrowsDelegations(t *testing.T) {
 	b.asked()
 	b.secure("www.sec.test", dns.TypeA)
 	b.insecure("www.plain.test", dns.TypeA)
-	if log := b.asked(); strings.Contains(strings.Join(log, "|"), " NS ") || times(log, "www.plain.test.") != 1 {
+	if log := b.asked(); strings.Contains(strings.Join(log, "|"), " NS ") || times(log, "plain.test. A") != 0 {
 		t.Errorf("%v", log)
 	}
 }
