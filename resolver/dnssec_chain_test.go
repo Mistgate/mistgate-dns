@@ -902,6 +902,8 @@ func TestAuditUnsignedAndSilent(t *testing.T) {
 	b.insecure("www.plain.test", dns.TypeA)
 	b.insecure("alias.sec.test", dns.TypeA)
 	b.sPlain.change(nil)
+	b.plain.add(t, "loop.plain.test. 300 IN CNAME pool.plain.test.", "pool.plain.test. 300 IN CNAME loop.plain.test.")
+	b.insecure("loop.plain.test", dns.TypeA)
 	b.sSec.change(fail)
 	b.sSec2.change(fail)
 	b.fresh()
@@ -936,7 +938,7 @@ func TestAuditBorrowsDelegations(t *testing.T) {
 	b.asked()
 	b.secure("www.sec.test", dns.TypeA)
 	b.insecure("www.plain.test", dns.TypeA)
-	if log := b.asked(); strings.Contains(strings.Join(log, "|"), " NS ") {
+	if log := b.asked(); strings.Contains(strings.Join(log, "|"), " NS ") || times(log, "www.plain.test.") != 1 {
 		t.Errorf("%v", log)
 	}
 }

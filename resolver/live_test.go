@@ -276,6 +276,9 @@ func TestLiveDNSSEC(t *testing.T) {
 			if try > 0 {
 				audited = New(opts)
 			}
+			q := new(dns.Msg)
+			q.SetQuestion(name, qtype)
+			audited.recurse(context.Background(), q) // an audit follows a lookup, and knows the servers from it
 			got = audited.audit(context.Background(), name, qtype)
 			if got.status == secUnchecked {
 				if got.why == whyRootKey {
