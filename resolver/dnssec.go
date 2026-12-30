@@ -41,6 +41,7 @@ type verdict struct {
 	reason   bogusReason // set with secBogus
 	ttl      uint32      // set with secSecure, secInsecure and wildcard: the result is kept no longer than this
 	wildcard string      // the records were made from this wildcard: unchecked until a proof says no closer name exists
+	why      uncheckedWhy
 }
 
 func bogus(r bogusReason) verdict { return verdict{status: secBogus, reason: r} }
@@ -243,7 +244,7 @@ func (v *validation) rrset(zone string, keys, set []dns.RR, sigs []*dns.RRSIG) v
 	}
 	// A key we do not use may well have signed. A failed check beside it says nothing: tags collide.
 	if unusable {
-		return verdict{}
+		return unchecked(whyKey)
 	}
 	return bogus(reason)
 }
