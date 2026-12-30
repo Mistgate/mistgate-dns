@@ -39,7 +39,8 @@ func (v *validation) noName(zone string, keys, authority []dns.RR, name string) 
 	return v.prove(zone, keys, authority, name, true, func(a absence, name string) secStatus { return a.noName(name) })
 }
 
-// noData checks an answer without records: the name, or the wildcard that answers for it, has none of qtype.
+// noData checks an answer without records: the name, or the wildcard that answers for it, has none of qtype. A record of
+// the name itself is taken without a look at the names above: a zone has no names below its DNAME (RFC 6672 section 2.4).
 func (v *validation) noData(zone string, keys, authority []dns.RR, name string, qtype uint16) verdict {
 	return v.prove(zone, keys, authority, name, true, func(a absence, name string) secStatus { return a.noData(name, qtype) })
 }
@@ -173,6 +174,9 @@ func (v *validation) read(zone string, keys, authority []dns.RR, soa bool) (abse
 		if s, ok := sets[key][0].(*dns.SOA); ok {
 			out.ttl = min(out.ttl, s.Minttl) // RFC 2308 section 5
 		}
+	}
+	if soa && sets[id{zone, dns.TypeSOA}] == nil {
+		out.ttl = 0 // without the SOA a negative answer is not kept (RFC 2308 section 5)
 	}
 	// Only now are the iterations known to be the zone's own (RFC 9276 section 3.2).
 	if params != nil && params.Iterations > maxIterations {

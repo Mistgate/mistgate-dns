@@ -249,7 +249,12 @@ func TestLiveDNSSEC(t *testing.T) {
 	}
 	words := [...]string{secUnchecked: "unchecked", secSecure: "secure", secInsecure: "insecure", secBogus: "bogus"}
 	names := liveNames(t)
-	r := New(Options{CacheBytes: 4 << 20})
+	var queries atomic.Int32 // each is asked over a socket of its own
+	opts := Options{CacheBytes: 1 << 20, Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		queries.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}}
+	r := New(opts)
 	var mu sync.Mutex
 	counts := map[string]int{}
 	count := func(what string) {
@@ -269,8 +274,11 @@ func TestLiveDNSSEC(t *testing.T) {
 		for try := range 2 {
 			audited := r
 			if try > 0 {
-				audited = New(Options{CacheBytes: 1 << 20})
+				audited = New(opts)
 			}
+			q := new(dns.Msg)
+			q.SetQuestion(name, qtype)
+			audited.recurse(context.Background(), q) // an audit follows a lookup, and knows the servers from it
 			got = audited.audit(context.Background(), name, qtype)
 			if got.status == secUnchecked {
 				if got.why == whyRootKey {
@@ -332,7 +340,7 @@ func TestLiveDNSSEC(t *testing.T) {
 	}
 	close(queue)
 	wg.Wait()
-	t.Logf("SUMMARY %d names in %v: %v", len(names), time.Since(start).Round(time.Second), counts)
+	t.Logf("SUMMARY %d names in %v, %d queries: %v", len(names), time.Since(start).Round(time.Second), queries.Load(), counts)
 	if counts["unchecked"] > len(names)/10 || counts["secure"] == 0 {
 		t.Errorf("too little was checked: %v", counts)
 	}

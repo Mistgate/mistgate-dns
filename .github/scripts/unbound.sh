@@ -19,7 +19,9 @@ server:
 	do-ip6: no
 	ede: yes
 remote-control:
-	control-enable: no
+	control-enable: yes
+	control-interface: 127.0.0.1
+	control-use-cert: no
 CONF
 log=$(mktemp)
 sudo unbound -c /etc/unbound/compare.conf > "$log" 2>&1 &

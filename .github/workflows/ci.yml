@@ -41,6 +41,9 @@ jobs:
         env:
           RESOLVER_LIVE: "1"
           RESOLVER_UNBOUND: 127.0.0.1:5353
+      - name: what Unbound asked
+        if: always()
+        run: sudo unbound-control -c /etc/unbound/compare.conf stats_noreset | grep -E "total.num.queries=|udpout|tcpout" || true
   # Only when started by hand: many names, a long time.
   dnssec-names:
     if: github.event_name == 'workflow_dispatch'

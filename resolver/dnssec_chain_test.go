@@ -552,7 +552,7 @@ func TestAuditResponseCodeAndProof(t *testing.T) {
 		want[name] = n.Load() - before
 	}
 	nx := func(q, m *dns.Msg, _ string) {
-		if strings.HasPrefix(q.Question[0].Name, "ent.") {
+		if strings.HasPrefix(strings.ToLower(q.Question[0].Name), "ent.") {
 			m.Rcode = dns.RcodeNameError
 		}
 	}
@@ -733,6 +733,12 @@ func TestAuditDSInAReferral(t *testing.T) {
 	})
 	b.secure("www.sec.test", dns.TypeA)
 	b.secure("sec.test", dns.TypeDS)
+	// A referral without a DS set brings the proof but no SOA. It is remembered all the same.
+	b.sTest.change(func(_, m *dns.Msg, _ string) { drop(m, dns.TypeSOA, dns.TypeSOA) })
+	b.fresh()
+	if got := b.want("www.plain.test", dns.TypeA, secInsecure, bogusNone, 0); got.ttl == 0 || b.r.aud.keys.items["plain.test."] == nil {
+		t.Errorf("not remembered: %+v", got)
+	}
 }
 
 // uk and co.uk on the same servers: the cut is found by its DS set, and a proof is read as that of one zone.
@@ -758,7 +764,11 @@ func TestAuditParentAndChildOnOneServer(t *testing.T) {
 	b.secure("nope.uk", dns.TypeA)
 	b.secure("www.co.uk", dns.TypeA)
 	b.secure("nope.co.uk", dns.TypeA)
+	b.secure("www.co.uk", dns.TypeAAAA)
 	b.secure("co.uk", dns.TypeDS)
+	if n := times(b.asked(), "co.uk. NS"); n != 1 {
+		t.Errorf("asked %d times whether co.uk is served here", n)
+	}
 	b.insecure("www.plain.co.uk", dns.TypeA)
 	b.insecure("nope.plain.co.uk", dns.TypeA)
 	// The answer of a child must be signed by the child, not by its parent.
@@ -875,6 +885,102 @@ func TestAuditOneBadServer(t *testing.T) {
 	order()
 	b.secure("sec.test", dns.TypeDNSKEY)
 	b.unchecked("www.sec.test", dns.TypeA, whyNoAnswer)
+	// Unless a third server answers.
+	third := &sserver{t: t, ip: b.l.reserve(), zones: []*szone{b.sec}}
+	third.addr = b.l.serveAt(third.ip, third)
+	b.test.add(t, "sec.test. 300 IN NS ns9.sec.test.", "ns9.sec.test. 300 IN A "+third.ip)
+	order()
+	b.r.aud.rec.rtt.m[netip.MustParseAddrPort(third.addr).String()] = &rttState{srtt: 300 * time.Millisecond}
+	b.secure("www.sec.test", dns.TypeA)
+}
+
+// Below an unsigned delegation it gets no worse: a server that is silent there leaves the name unsigned.
+func TestAuditUnsignedAndSilent(t *testing.T) {
+	b := newSignedLab(t)
+	fail := func(_, m *dns.Msg, _ string) { m.Rcode, m.Answer, m.Ns = dns.RcodeServerFailure, nil, nil }
+	b.sPlain.change(fail)
+	b.insecure("www.plain.test", dns.TypeA)
+	b.insecure("alias.sec.test", dns.TypeA)
+	b.sPlain.change(nil)
+	b.plain.add(t, "loop.plain.test. 300 IN CNAME pool.plain.test.", "pool.plain.test. 300 IN CNAME loop.plain.test.")
+	b.insecure("loop.plain.test", dns.TypeA)
+	b.sSec.change(fail)
+	b.sSec2.change(fail)
+	b.fresh()
+	b.insecure("back.plain.test", dns.TypeA) // into a signed zone that is silent
+	b.unchecked("www.sec.test", dns.TypeA, whyNoAnswer)
+}
+
+// Names with broken signatures in a zone with good keys do not make every audit read the root again.
+func TestAuditBogusNamesKeepTheChain(t *testing.T) {
+	b := newSignedLab(t)
+	forge := func(_, m *dns.Msg, _ string) { spoil(m, dns.TypeA) }
+	b.sSec.change(forge)
+	b.sSec2.change(forge)
+	for i := range 10 {
+		b.bogus(fmt.Sprintf("n%d.wild.sec.test", i), dns.TypeA, bogusSignature)
+	}
+	if log := b.asked(); times(log, ". DNSKEY") != 1 || times(log, "test. DNSKEY") != 1 || times(log, "sec.test. DNSKEY") != 1 {
+		t.Errorf("%v", log)
+	}
+}
+
+// What people's lookups have learnt about servers saves the audit from asking for them.
+func TestAuditBorrowsDelegations(t *testing.T) {
+	b := newSignedLab(t)
+	for _, name := range []string{"www.sec.test.", "www.plain.test."} {
+		q := new(dns.Msg)
+		q.SetQuestion(name, dns.TypeA)
+		if _, err := b.r.recurse(context.Background(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.asked()
+	b.secure("www.sec.test", dns.TypeA)
+	b.insecure("www.plain.test", dns.TypeA)
+	if log := b.asked(); strings.Contains(strings.Join(log, "|"), " NS ") || times(log, "plain.test. A") != 0 {
+		t.Errorf("%v", log)
+	}
+}
+
+// A CNAME on the way down is no cut, but only its signature says that it is there.
+func TestAuditForgedCNAMEOnTheWay(t *testing.T) {
+	b := newSignedLab(t)
+	b.secure("x.alias.sec.test", dns.TypeA)
+	forge := func(_, m *dns.Msg, _ string) { spoil(m, dns.TypeCNAME) }
+	b.sSec.change(forge)
+	b.sSec2.change(forge)
+	b.fresh()
+	b.bogus("x.alias.sec.test", dns.TypeA, bogusSignature)
+}
+
+// A verdict lives no longer than any part of its chain.
+func TestAuditTTL(t *testing.T) {
+	b := newSignedLab(t)
+	b.sec.add(t, "long.sec.test. 3600 IN A 192.0.2.1")
+	b.n3.add(t, "long.n3.test. 3600 IN A 192.0.2.1")
+	if got := b.want("long.sec.test", dns.TypeA, secSecure, bogusNone, 0); got.ttl != 300 {
+		t.Errorf("above the TTL of the DS set: %d", got.ttl)
+	}
+	b.now = secNow.Add(200 * time.Second) // 100 are left of "test."
+	if got := b.want("long.n3.test", dns.TypeA, secSecure, bogusNone, 0); got.ttl != 100 {
+		t.Errorf("with a zone above from memory: %d", got.ttl)
+	}
+	// An algorithm we do not check, in a DS set whose signature ends soon.
+	b.now = secNow
+	ds := b.sec.key.ds(dns.SHA256)
+	ds.Algorithm = dns.ED448
+	b.test.setDS("sec.test.", ds)
+	b.sTest.change(func(q, m *dns.Msg, _ string) {
+		if len(m.Answer) > 0 && strings.EqualFold(q.Question[0].Name, "sec.test.") && q.Question[0].Qtype == dns.TypeDS {
+			set := b.test.records("sec.test.", dns.TypeDS)
+			m.Answer = append(set, b.test.key.sign(t, set, func(s *dns.RRSIG) { s.Expiration = uint32(secNow.Unix()) + 100 }))
+		}
+	})
+	b.fresh()
+	if got := b.want("long.sec.test", dns.TypeA, secInsecure, bogusNone, 0); got.ttl != 100 {
+		t.Errorf("insecure: %d", got.ttl)
+	}
 }
 
 // After a key rollover the keys at hand fail: they are read again, once.
@@ -884,11 +990,19 @@ func TestAuditKeyRollover(t *testing.T) {
 	b.sec.setKey(newSecKey(t, "sec.test.", dns.ED25519, dns.ZONE|dns.SEP, 2))
 	b.test.setDS("sec.test.", b.sec.key.ds(dns.SHA256))
 	b.asked()
+	b.now = b.now.Add(time.Minute) // keys younger than that are not read again
 	b.secure("www.sec.test", dns.TypeA)
 	log := b.asked()
 	if times(log, "sec.test. DS") != 1 || times(log, "sec.test. DNSKEY") != 1 {
 		t.Errorf("%v", log)
 	}
+	// The zone above has new keys, and a zone not asked about yet is checked with the old ones first.
+	b.test.setKey(newSecKey(t, "test.", dns.ED25519, dns.ZONE|dns.SEP, 2))
+	b.root.setDS("test.", b.test.key.ds(dns.SHA256))
+	b.now = b.now.Add(time.Minute)
+	b.secure("www.n3.test", dns.TypeA)
+	b.asked()
+	b.now = b.now.Add(time.Minute)
 	// A zone that is broken stays bogus after one more reading.
 	forge := func(_, m *dns.Msg, _ string) { spoil(m, dns.TypeA) }
 	b.sSec.change(forge)
@@ -1044,11 +1158,17 @@ func TestAuditReasons(t *testing.T) {
 	}
 	b.unchecked("www.sec.test", dns.TypeA, whyRootKey)
 	b.asked()
-	b.unchecked("www.sec.test", dns.TypeA, whyRootKey) // and nothing of it is remembered
+	b.unchecked("www.sec.test", dns.TypeA, whyRootKey)
+	if log := b.asked(); len(log) != 0 {
+		t.Errorf("the root was asked again within a minute: %v", log)
+	}
+	b.now = b.now.Add(time.Minute)
+	b.unchecked("www.sec.test", dns.TypeA, whyRootKey)
 	if n := times(b.asked(), ". DNSKEY"); n == 0 {
 		t.Error("the root keys were not asked again")
 	}
 	trustAnchors = anchors
+	b.fresh()
 
 	// The DS set names algorithms we do not check: unsigned, and the keys are not asked for.
 	ds := b.sec.key.ds(dns.SHA256)
@@ -1086,7 +1206,7 @@ func TestAuditReasons(t *testing.T) {
 	b.fresh()
 	b.unchecked("www.sec.test", dns.TypeA, whyNoAnswer)
 	b.fresh()
-	ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond) // less than one silent server takes
 	defer cancel()
 	if got := b.r.audit(ctx, "www.sec.test", dns.TypeA); got.status != secUnchecked || got.why != whyTime {
 		t.Errorf("out of time: %+v", got)
@@ -1119,6 +1239,23 @@ func TestAuditQueryLimits(t *testing.T) {
 	b.unchecked(labels+".n3.test", dns.TypeA, whyLimit)
 	if n := len(b.asked()); n > maxUpstreamQueries {
 		t.Errorf("%d queries", n)
+	}
+
+	// The second question about a bogus answer counts too.
+	b.fresh()
+	b.sN3.change(func(_, m *dns.Msg, network string) {
+		if network == "udp" {
+			drop(m, 0, dns.TypeNSEC3)
+		}
+	})
+	for _, s := range b.servers() {
+		if s != b.sN3 {
+			s.change(nil)
+		}
+	}
+	b.unchecked(labels+".n3.test", dns.TypeA, whyLimit)
+	if all := strings.Join(b.asked(), "\n"); strings.Count(all, " DS ")+strings.Count(all, " DNSKEY ") > maxChainQueries {
+		t.Errorf("%s", all)
 	}
 }
 
@@ -1166,6 +1303,9 @@ func TestKeyMemory(t *testing.T) {
 		if b.r.aud.keys.items[name] == nil {
 			t.Errorf("%s is not remembered", name)
 		}
+	}
+	if e := b.r.aud.keys.items["www.sec.test."].Value.(*keyEntry); e.step.keys != nil || e.step.zone != "" {
+		t.Errorf("a name that is no zone keeps keys: %+v", e.step)
 	}
 	// As long as the DS set lives, the root as long as its anchors.
 	b.now = secNow.Add(299 * time.Second)
@@ -1255,6 +1395,9 @@ func TestKeyMemoryOfFailures(t *testing.T) {
 	b.sSec2.change(forge)
 	b.fresh()
 	b.bogus("www.sec.test", dns.TypeA, bogusSignature)
+	if e := b.r.aud.keys.items["sec.test."].Value.(*keyEntry); e.step.keys != nil {
+		t.Error("the keys of a bogus zone are kept")
+	}
 	b.asked()
 	b.now = secNow.Add(59 * time.Second)
 	b.bogus("www.sec.test", dns.TypeA, bogusSignature)
@@ -1293,6 +1436,13 @@ func TestKeyMemoryLimit(t *testing.T) {
 	keep("d.")
 	if got := slices.Sorted(maps.Keys(k.items)); !slices.Equal(got, []string{"a.", "c.", "d."}) {
 		t.Errorf("%v", got)
+	}
+	// Remembered again, an entry takes the place of the old one; one that does not fit pushes nothing out.
+	keep("a.")
+	keep("a.")
+	k.put("big.", step{verdict: verdict{status: secSecure, ttl: 60}, keys: slices.Repeat(setOf(b.sec.key.rr), 20)})
+	if k.size != keyMemoryBytes || len(k.items) != 3 || k.items["big."] != nil {
+		t.Errorf("%d bytes, %d entries", k.size, len(k.items))
 	}
 	// Names that differ in where a label ends are different names (GHSA-rx82-4p2j-j5cv).
 	k = newAuditor(&b.r.opts).keys
