@@ -1277,10 +1277,14 @@ func TestAuditReasons(t *testing.T) {
 	b.fresh()
 	b.unchecked("www.sec.test", dns.TypeA, whyNoAnswer)
 	b.fresh()
-	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond) // less than one silent server takes
+	// Ended while a server is asked. Not by a deadline: that one is the connection's too, and either may be noticed first.
+	ctx, cancel = context.WithCancel(context.Background())
 	defer cancel()
+	ended := func(q, m *dns.Msg, network string) { cancel(); silent(q, m, network) }
+	b.sSec.change(ended)
+	b.sSec2.change(ended)
 	if got := b.r.audit(ctx, "www.sec.test", dns.TypeA); got.status != secUnchecked || got.why != whyTime {
-		t.Errorf("out of time: %+v", got)
+		t.Errorf("cancelled on the way: %+v", got)
 	}
 }
 
