@@ -59,7 +59,7 @@ jobs:
       - run: sh .github/scripts/unbound.sh
       - run: |
           curl -fsSL -o "$RUNNER_TEMP/top.zip" https://tranco-list.eu/top-1m.csv.zip
-          unzip -p "$RUNNER_TEMP/top.zip" | head -n "$COUNT" | sed "s/,/,$PREFIX/" > "$RUNNER_TEMP/names.csv"
+          unzip -p "$RUNNER_TEMP/top.zip" | head -n "$COUNT" | awk -F, '{print $1 "," ENVIRON["PREFIX"] $2}' > "$RUNNER_TEMP/names.csv"
         env:
           COUNT: ${{ inputs.names }}
           PREFIX: ${{ inputs.prefix }}

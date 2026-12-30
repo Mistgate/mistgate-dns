@@ -796,6 +796,10 @@ func TestAuditZoneOnTheRootServers(t *testing.T) {
 	if log := b.asked(); times(log, "arpa. NS") != 1 {
 		t.Errorf("%v", log)
 	}
+	// Roots on a port of their own are not asked on port 53 for it.
+	b.r = b.resolver(func(o *Options) { o.labPort = nil })
+	b.secure("www.arpa", dns.TypeA)
+	b.secure("www.arpa", dns.TypeAAAA)
 }
 
 // "No such record" about the servers of a zone does not make its parent's servers its own.
@@ -811,6 +815,23 @@ func TestAuditServersDenied(t *testing.T) {
 	}
 	b.sTest.change(nil)
 	b.now = b.now.Add(2 * time.Minute) // a bogus zone is remembered for a minute
+	b.secure("www.sec.test", dns.TypeA)
+
+	// The same at the root.
+	b.fresh()
+	b.sRoot.change(func(q, m *dns.Msg, _ string) {
+		if q.Question[0].Qtype == dns.TypeNS && strings.EqualFold(q.Question[0].Name, "test.") {
+			m.Authoritative, m.Answer, m.Ns, m.Extra = true, nil, b.root.records(".", dns.TypeSOA), nil
+		}
+	})
+	if got := b.audit("www.sec.test", dns.TypeA); got.status == secSecure {
+		t.Fatal("the servers of test were found without an answer")
+	}
+	if d := b.r.aud.rec.closest("test."); d != nil {
+		t.Errorf("remembered: %+v", d)
+	}
+	b.sRoot.change(nil)
+	b.now = b.now.Add(2 * time.Minute)
 	b.secure("www.sec.test", dns.TypeA)
 }
 
@@ -915,9 +936,14 @@ func TestAuditOneBadServer(t *testing.T) {
 	b.sSec2.change(func(_, m *dns.Msg, _ string) { m.Rcode, m.Answer, m.Ns = dns.RcodeServerFailure, nil, nil })
 	order()
 	b.secure("www.sec.test", dns.TypeA)
+	// Nor does one that does not know the zone count as an answer.
+	b.sSec2.change(func(_, m *dns.Msg, _ string) { m.Authoritative, m.Answer, m.Ns = false, nil, nil })
+	order()
+	b.secure("www.sec.test", dns.TypeA)
 	b.sSec.change(bad)
 	order()
 	b.bogus("www.sec.test", dns.TypeA, bogusSignature)
+	b.sSec2.change(func(_, m *dns.Msg, _ string) { m.Rcode, m.Answer, m.Ns = dns.RcodeServerFailure, nil, nil })
 	// The second question fails everywhere: nothing is proven either way.
 	b.sSec.change(func(_, m *dns.Msg, network string) {
 		spoil(m, dns.TypeA)
