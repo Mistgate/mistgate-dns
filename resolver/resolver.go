@@ -35,6 +35,10 @@ type Options struct {
 
 	NoRecursion bool // never ask the root: without Upstreams every query goes to Fallback
 
+	// AuditDNSSEC checks one in this many lookups that recursion answered for a client, in the background, and counts the
+	// DNSSEC verdict; answers are not changed. 0 = no checks.
+	AuditDNSSEC int
+
 	labPort func(netip.Addr) uint16 // test-only: port for a loopback lab address
 }
 
@@ -43,9 +47,18 @@ type Counters struct {
 	Busy                                                                                                                 uint64 // queries refused because their client had too many waiting; also in SERVFAIL or StaleServed
 	Blocked                                                                                                              uint64 // answers of ExchangeBlocking that a list replaced
 	Forged                                                                                                               uint64 // lookups where an encrypted fallback knew a name that recursion said did not exist without SOA
+
+	// What the checks of AuditDNSSEC found. A check that ends adds one to one of these.
+	DNSSECSecure, DNSSECInsecure uint64 // signed and right; unsigned
+	// Wrong: signatures missing; no key or signature that fits; out of their time; no proof that there is nothing.
+	DNSSECNoSignature, DNSSECBadSignature, DNSSECExpired, DNSSECNoProof uint64
+	DNSSECUnchecked                                                     uint64 // could not be checked, for another reason
+	DNSSECRootKey, DNSSECClock                                          uint64 // old anchors in this build; a clock set back
 }
 type counters struct {
 	queries, hits, stale, nxdomain, servfail, refused, upstreamErrors, panics, recursions, fallbacks, busy, blocked, forged atomic.Uint64
+
+	secure, insecure, noSignature, badSignature, expired, noProof, unchecked, rootKey, clock atomic.Uint64 // dnssec_count.go
 }
 type entry struct {
 	servfail        bool
@@ -94,6 +107,7 @@ type Resolver struct {
 	stats     counters
 	rec       *recursor
 	aud       *auditor // the DNSSEC audit, see dnssec_chain.go
+	sampled   sampler  // which lookups it checks
 }
 
 func New(opts Options) *Resolver {
@@ -129,7 +143,15 @@ func New(opts Options) *Resolver {
 }
 func (r *Resolver) Stats() Counters {
 	s := &r.stats
-	return Counters{s.queries.Load(), s.hits.Load(), s.stale.Load(), s.nxdomain.Load(), s.servfail.Load(), s.refused.Load(), s.upstreamErrors.Load(), s.panics.Load(), s.recursions.Load(), s.fallbacks.Load(), r.rec.breaker.count(), s.busy.Load(), s.blocked.Load(), s.forged.Load()}
+	return Counters{
+		Queries: s.queries.Load(), Hits: s.hits.Load(), StaleServed: s.stale.Load(), NXDOMAIN: s.nxdomain.Load(),
+		SERVFAIL: s.servfail.Load(), Refused: s.refused.Load(), UpstreamErrors: s.upstreamErrors.Load(), Panics: s.panics.Load(),
+		Recursions: s.recursions.Load(), Fallbacks: s.fallbacks.Load(), BreakerTrips: r.rec.breaker.count(),
+		Busy: s.busy.Load(), Blocked: s.blocked.Load(), Forged: s.forged.Load(),
+		DNSSECSecure: s.secure.Load(), DNSSECInsecure: s.insecure.Load(), DNSSECNoSignature: s.noSignature.Load(),
+		DNSSECBadSignature: s.badSignature.Load(), DNSSECExpired: s.expired.Load(), DNSSECNoProof: s.noProof.Load(),
+		DNSSECUnchecked: s.unchecked.Load(), DNSSECRootKey: s.rootKey.Load(), DNSSECClock: s.clock.Load(),
+	}
 }
 
 // allow applies the per-client token bucket. The agent's own lookups (client "") are not limited.
@@ -401,6 +423,7 @@ func (r *Resolver) exchange(ctx context.Context, wire []byte, client string, tcp
 		o.Option = opts
 	}
 	var ans *dns.Msg
+	recursed := false // recursion's own answer is what this client gets: the one lookup that may be checked for DNSSEC
 	if !allowed {
 		r.stats.refused.Add(1)
 		ans = response(&q, dns.RcodeRefused)
@@ -428,7 +451,8 @@ func (r *Resolver) exchange(ctx context.Context, wire []byte, client string, tcp
 				}()
 			}
 		} else {
-			b, err := r.resolveWait(ctx, key, q.Copy(), state == 2, client)
+			b, byRecursion, err := r.resolveWait(ctx, key, q.Copy(), state == 2, client)
+			recursed = byRecursion
 			if errors.Is(err, errClientBusy) {
 				r.stats.busy.Add(1)
 			}
@@ -451,6 +475,7 @@ func (r *Resolver) exchange(ctx context.Context, wire []byte, client string, tcp
 		if list != nil && !allowed && list.leadsToBlocked(ans) {
 			r.stats.blocked.Add(1)
 			ans = blockedAnswer(&q)
+			recursed = false
 		}
 	}
 	ans.Id = q.Id
@@ -481,7 +506,12 @@ func (r *Resolver) exchange(ctx context.Context, wire []byte, client string, tcp
 	if !tcp {
 		ans.Truncate(size)
 	}
-	return pack(ans)
+	out = pack(ans)
+	// The lookups of the program itself are not those of people.
+	if recursed && client != "" {
+		r.sample(q.Question[0])
+	}
+	return out
 }
 func cacheKey(q *dns.Msg) [32]byte {
 	d := q.Question[0]
@@ -654,49 +684,56 @@ func (r *Resolver) put(k [32]byte, m *dns.Msg) {
 
 // resolveWait waits for resolve; with a stale answer at hand it gives up after staleAfter and lets resolve finish
 // in the background, so the next client gets the fresh answer.
-func (r *Resolver) resolveWait(ctx context.Context, k [32]byte, q *dns.Msg, haveStale bool, client string) ([]byte, error) {
+func (r *Resolver) resolveWait(
+	ctx context.Context, k [32]byte, q *dns.Msg, haveStale bool, client string,
+) (wire []byte, recursed bool, err error) {
 	wait := clientWait
 	if haveStale {
 		wait = 0 // the stale answer is better now
 	}
 	if !r.enter(ctx, client, wait) {
-		return nil, errClientBusy
+		return nil, false, errClientBusy
 	}
 	if !haveStale {
 		defer r.leave(client)
 		return r.resolve(ctx, k, q, false)
 	}
 	type result struct {
-		b   []byte
-		err error
+		b        []byte
+		recursed bool
+		err      error
 	}
 	ch := make(chan result, 1)
 	go func() {
 		defer r.leave(client) // it holds its slot after the client got the stale answer
-		b, err := r.resolve(context.WithoutCancel(ctx), k, q, false)
-		ch <- result{b, err}
+		b, recursed, err := r.resolve(context.WithoutCancel(ctx), k, q, false)
+		ch <- result{b, recursed, err}
 	}()
 	t := time.NewTimer(staleAfter)
 	defer t.Stop()
 	select {
 	case res := <-ch:
-		return res.b, res.err
+		return res.b, res.recursed, res.err
 	case <-t.C:
-		return nil, errors.New("upstream slow")
+		return nil, false, errors.New("upstream slow")
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, false, ctx.Err()
 	}
 }
 
-func (r *Resolver) resolve(ctx context.Context, k [32]byte, q *dns.Msg, prefetch bool) (out []byte, resultErr error) {
+// resolve looks q up, one lookup for all who ask at once, and keeps the answer. recursed: this call did the lookup, and
+// the answer is recursion's own.
+func (r *Resolver) resolve(
+	ctx context.Context, k [32]byte, q *dns.Msg, prefetch bool,
+) (out []byte, recursed bool, resultErr error) {
 	r.flightMu.Lock()
 	if f := r.flights[k]; f != nil {
 		r.flightMu.Unlock()
 		select {
 		case <-f.done:
-			return f.wire, f.err
+			return f.wire, false, f.err
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 	}
 	f := &flight{done: make(chan struct{})}
@@ -716,7 +753,7 @@ func (r *Resolver) resolve(ctx context.Context, k [32]byte, q *dns.Msg, prefetch
 	if !prefetch {
 		if cached, state := r.get(k); state == 1 {
 			f.wire = pack(cached)
-			return f.wire, nil
+			return f.wire, false, nil
 		}
 	}
 	select {
@@ -724,7 +761,7 @@ func (r *Resolver) resolve(ctx context.Context, k [32]byte, q *dns.Msg, prefetch
 		defer func() { <-r.slots }()
 	default:
 		f.err = errors.New("resolver busy")
-		return nil, f.err
+		return nil, false, f.err
 	}
 	// The leader works for every waiter, so one client going away must not cancel it.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queryTimeout)
@@ -735,19 +772,19 @@ func (r *Resolver) resolve(ctx context.Context, k [32]byte, q *dns.Msg, prefetch
 	if len(r.opts.Upstreams) > 0 {
 		m, f.err = r.forwardAll(ctx, q)
 	} else {
-		m, f.err = r.recursive(ctx, q)
+		m, recursed, f.err = r.recursive(ctx, q)
 	}
 	if f.err != nil {
 		// Cache the failure briefly only when nothing better is stored: a prefetch or a stale entry keeps its answer.
 		if _, state := r.get(k); prefetch || state != 0 {
-			return nil, f.err
+			return nil, false, f.err
 		}
 		m = response(q, dns.RcodeServerFailure)
 		f.err = nil
 	}
 	r.put(k, m)
 	f.wire = pack(m)
-	return f.wire, nil
+	return f.wire, recursed, nil
 }
 
 // queryTimeout is how long a query may look for its answer. Forwarders share what is left of it.
@@ -838,11 +875,12 @@ func (r *Resolver) forwardAll(ctx context.Context, q *dns.Msg) (*dns.Msg, error)
 
 // recursive answers from the root, and on failure hands the same query to the
 // fallback forwarders. While the circuit breaker is open it skips recursion
-// entirely and goes straight to the fallback.
-func (r *Resolver) recursive(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
+// entirely and goes straight to the fallback. recursed: the answer is recursion's.
+func (r *Resolver) recursive(ctx context.Context, q *dns.Msg) (_ *dns.Msg, recursed bool, _ error) {
 	if r.skipRecursion() {
 		r.stats.fallbacks.Add(1)
-		return r.fallback(ctx, q)
+		m, err := r.fallback(ctx, q)
+		return m, false, err
 	}
 	r.stats.recursions.Add(1)
 	m, err := r.recurseSoft(ctx, q)
@@ -852,18 +890,20 @@ func (r *Resolver) recursive(ctx context.Context, q *dns.Msg) (*dns.Msg, error) 
 	}
 	if ok {
 		if m.Rcode == dns.RcodeNameError && !hasSOA(m) {
-			return r.secondOpinion(ctx, q, m), nil
+			better := r.secondOpinion(ctx, q, m)
+			return better, better == m, nil
 		}
-		return m, nil
+		return m, true, nil
 	}
 	if len(r.opts.Fallback) == 0 {
 		if err == nil {
 			err = errors.New("recursion failed")
 		}
-		return nil, err
+		return nil, false, err
 	}
 	r.stats.fallbacks.Add(1)
-	return r.fallback(ctx, q)
+	m, err = r.fallback(ctx, q)
+	return m, false, err
 }
 
 // checkRecursion looks up a name of our own, and trips the breaker when that fails too. It tries twice, so that a few lost

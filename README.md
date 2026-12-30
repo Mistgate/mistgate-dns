@@ -230,6 +230,7 @@ Good to know:
 | `Roots` | the built-in addresses | Other root servers |
 | `Dial` | Go's `net.Dialer` | How connections are opened, for example through a certain interface. For `udp` it has to return a `net.PacketConn` too, as Go's own dialer does |
 | `RootCAs` | those of the system | Certificates trusted for DNS over HTTPS and TLS |
+| `AuditDNSSEC` | `0`: off | Check one in this many lookups with DNSSEC, in the background, and count the result. Answers are not changed |
 
 A server in `Fallback` and `Upstreams` is an IP address, never a name. `New` does not check them: one that is written wrong never answers.
 
@@ -262,6 +263,11 @@ A server in `Fallback` and `Upstreams` is an IP address, never a name. `New` doe
 | `UpstreamErrors` | Failures of servers in `Upstreams`. Those in `Fallback` are not counted |
 | `BreakerTrips` | How often the circuit breaker switched on |
 | `Panics` | Errors in the code that were caught. Should be 0 |
+| `DNSSECSecure`, `DNSSECInsecure` | Checks of `AuditDNSSEC` that found the answer signed and right; not signed |
+| `DNSSECNoSignature`, `DNSSECBadSignature`, `DNSSECExpired`, `DNSSECNoProof` | Checks that found the answer wrong: signatures missing; a key or a signature that does not fit; signatures out of date; no proof that there is no such name or record |
+| `DNSSECUnchecked` | Checks that could not be done, for example because a server did not answer |
+| `DNSSECRootKey` | Checks where no key of the root fits: this version of the library is probably too old |
+| `DNSSECClock` | Checks not done because the clock of the server is set before December 2026 |
 
 </details>
 
@@ -269,7 +275,7 @@ A server in `Fallback` and `Upstreams` is an IP address, never a name. `New` doe
 
 **Not in the code:**
 
-- **DNSSEC is not validated.** Recursion does not ask for signatures either, so a client that validates by itself gets none from it. The "validated" flag of a server in `Upstreams` or `Fallback` is passed on only when it was asked over HTTPS or TLS, and is not checked.
+- **Answers are not validated with DNSSEC.** A forged or broken answer goes to the client as it is. Recursion for a client does not ask for signatures, so a client that validates by itself gets none from it. With `AuditDNSSEC` set, the resolver repeats one in that many lookups in the background, with signatures, and checks what comes back, not the answer the client got. It only counts how many were right, not signed or wrong. This protects nobody. The "validated" flag of a server in `Upstreams` or `Fallback` is passed on only when it was asked over HTTPS or TLS, and is not checked.
 - **No listener:** no UDP or TCP server, no DNS over HTTPS or TLS for clients.
 - **No encryption to root and zone servers.**
 - **No protection against DNS rebinding:** a public name that points at a private address is answered as it is.

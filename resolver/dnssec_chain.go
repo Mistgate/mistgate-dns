@@ -14,9 +14,9 @@ import (
 )
 
 // DNSSEC: the chain of trust from the root down to an answer, asked for in queries of its own with DO=1. Nothing that
-// answers people calls this yet, and it changes nothing they depend on. It borrows the delegations that recursion has
-// learnt; which servers answer and how fast it notes in a recursor of its own, so large signed answers that do not get
-// through make no server look dead to people.
+// answers people waits for it (dnssec_count.go only counts its verdicts), and it changes nothing they depend on. It
+// borrows the delegations that recursion has learnt; which servers answer and how fast it notes in a recursor of its own,
+// so large signed answers that do not get through make no server look dead to people.
 
 // releasedAt is a time before this code was released, 2026-12-01: a clock before it is wrong, and signature times mean nothing to
 // it. Checking is not silently turned off: whoever is on the path can also set the clock.
