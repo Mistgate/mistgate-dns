@@ -230,6 +230,7 @@ Bilmekte fayda var:
 | `Roots` | yerleşik adresler | Başka kök sunucular |
 | `Dial` | Go'nun `net.Dialer` türü | Bağlantıların nasıl açılacağı, örneğin belirli bir arayüz üzerinden. `udp` için, Go'nun kendi dialer'ı gibi, aynı zamanda `net.PacketConn` olan bir sonuç döndürmelidir |
 | `RootCAs` | sistemin sertifikaları | DNS over HTTPS ve TLS için güvenilen sertifikalar |
+| `AuditDNSSEC` | `0`: kapalı | Özyinelemenin istemciye yanıtladığı bu sayıdaki her aramadan biri arka planda DNSSEC ile denetlenir ve sonuç sayılır; ama saniyede en çok 5, aynı anda en çok 2 denetim yapılır. Bir denetim en çok 32 sorgu gönderir. Yanıtlar değişmez |
 
 `Fallback` ve `Upstreams` içindeki bir sunucu IP adresidir, asla ad değildir. `New` bunları denetlemez: yanlış yazılmış olan hiçbir zaman yanıt vermez.
 
@@ -262,6 +263,11 @@ Bilmekte fayda var:
 | `UpstreamErrors` | `Upstreams` içindeki sunucuların hataları. `Fallback` içindekilerin hataları sayılmaz |
 | `BreakerTrips` | Devre kesicinin kaç kez devreye girdiği |
 | `Panics` | Kodda yakalanan hatalar. 0 olmalı |
+| `DNSSECSecure`, `DNSSECInsecure` | `AuditDNSSEC` denetimlerinden yanıtı imzalı ve doğru bulanlar; imzasız bulanlar |
+| `DNSSECNoSignature`, `DNSSECBadSignature`, `DNSSECExpired`, `DNSSECNoProof` | Yanıtı yanlış bulan denetimler: imzalar yok; anahtar ya da imza uymuyor; imzaların tarihi geçerli değil; adın ya da kaydın olmadığına dair kanıt yok |
+| `DNSSECUnchecked` | Yapılamayan denetimler, örneğin bir sunucu yanıt vermediği için |
+| `DNSSECRootKey` | Hiçbir kök anahtarının uymadığı denetimler: büyük olasılıkla kütüphanenin bu sürümü eski |
+| `DNSSECClock` | Sunucunun saati Aralık 2026 öncesine ayarlı olduğu için yapılmayan denetimler |
 
 </details>
 
@@ -269,7 +275,7 @@ Bilmekte fayda var:
 
 **Kodda olmayanlar:**
 
-- **DNSSEC doğrulanmaz.** Özyineleme imzaları da istemez; bu yüzden kendisi doğrulayan bir istemci ondan imza alamaz. `Upstreams` ya da `Fallback` içindeki bir sunucunun "doğrulandı" bayrağı yalnızca sunucuya HTTPS ya da TLS ile sorulduysa aktarılır ve denetlenmez.
+- **Yanıtlar DNSSEC ile doğrulanmaz.** Sahte ya da bozuk bir yanıt istemciye olduğu gibi gider. İstemci için yapılan özyineleme imzaları istemez; bu yüzden kendisi doğrulayan bir istemci ondan imza alamaz. `AuditDNSSEC` ayarlıysa çözücü, bu sayıdaki her aramadan en çok birini arka planda, bu kez imzalarla yineler ve istemcinin aldığı yanıtı değil, yeni geleni denetler. Yalnızca kaçının doğru, imzasız ya da yanlış olduğunu sayar. Bu kimseyi korumaz. `Upstreams` ya da `Fallback` içindeki bir sunucunun "doğrulandı" bayrağı yalnızca sunucuya HTTPS ya da TLS ile sorulduysa aktarılır ve denetlenmez.
 - **Dinleyici yok:** UDP ya da TCP sunucusu yok, istemciler için DNS over HTTPS ya da TLS de yok.
 - **Kök ve bölge sunucularına giden trafikte şifreleme yok.**
 - **DNS rebinding'e karşı koruma yok:** özel bir adrese işaret eden herkese açık bir ad olduğu gibi yanıtlanır.

@@ -230,6 +230,7 @@ for _, rr := range answer.Answer {
 | `Roots` | 内置地址 | 其他根服务器 |
 | `Dial` | Go 的 `net.Dialer` | 连接的打开方式，例如经由某个网络接口。对于 `udp`，它返回的值还必须实现 `net.PacketConn`，Go 自带的 dialer 就是如此 |
 | `RootCAs` | 系统的证书 | DNS over HTTPS 和 TLS 所信任的证书 |
+| `AuditDNSSEC` | `0`：关闭 | 由递归为客户端得到应答的解析，每这么多次在后台用 DNSSEC 检查其中一次，但每秒最多 5 次、同时最多 2 次，并对结果计数。一次检查最多发出 32 个查询。应答不会改变 |
 
 `Fallback` 和 `Upstreams` 中的服务器是 IP 地址，绝不能是域名。`New` 不检查它们：写错的服务器永远不会应答。
 
@@ -262,6 +263,11 @@ for _, rr := range answer.Answer {
 | `UpstreamErrors` | `Upstreams` 中服务器的失败次数。`Fallback` 中服务器的失败不计入 |
 | `BreakerTrips` | 熔断器触发的次数 |
 | `Panics` | 代码中被捕获的错误。应为 0 |
+| `DNSSECSecure`、`DNSSECInsecure` | `AuditDNSSEC` 检查中，应答已签名且正确的次数；应答未签名的次数 |
+| `DNSSECNoSignature`、`DNSSECBadSignature`、`DNSSECExpired`、`DNSSECNoProof` | 发现应答错误的检查：缺少签名；密钥或签名不匹配；签名不在有效期内；没有证据表明该域名或记录不存在 |
+| `DNSSECUnchecked` | 未能完成的检查，例如因为服务器没有应答 |
+| `DNSSECRootKey` | 根的密钥一个都不匹配的检查：很可能是本库的版本太旧 |
+| `DNSSECClock` | 因服务器时钟早于 2026 年 12 月而没有做的检查 |
 
 </details>
 
@@ -269,7 +275,7 @@ for _, rr := range answer.Answer {
 
 **代码中没有的**：
 
-- **不验证 DNSSEC**。递归时也不请求签名，因此自行验证的客户端从它那里拿不到签名。`Upstreams` 或 `Fallback` 中服务器的“已验证”标志只有在通过 HTTPS 或 TLS 查询时才会传递，且不经核查。
+- **应答不经 DNSSEC 验证**。伪造或损坏的应答会原样交给客户端。为客户端做递归时不请求签名，因此自行验证的客户端从它那里拿不到签名。设置 `AuditDNSSEC` 后，每这么多次解析，解析器会在后台带签名重做其中最多一次，检查的是新得到的应答，而不是客户端收到的那个。它只统计正确、未签名和错误的次数，不为任何人提供保护。`Upstreams` 或 `Fallback` 中服务器的“已验证”标志只有在通过 HTTPS 或 TLS 查询时才会传递，且不经核查。
 - **没有监听器**：没有 UDP 或 TCP 服务器，也不向客户端提供 DNS over HTTPS 或 TLS。
 - **到根服务器和区域服务器的查询不加密**。
 - **没有针对 DNS rebinding 的防护**：指向私有地址的公共域名会原样应答。

@@ -626,7 +626,7 @@ func TestFailedPrefetchKeepsAnswer(t *testing.T) {
 	q := unpack(t, testQuery(t, 1))
 	k := cacheKey(q)
 	r.put(k, answer(q, 60))
-	if _, err := r.resolve(context.Background(), k, q, true); err == nil {
+	if _, _, err := r.resolve(context.Background(), k, q, true); err == nil {
 		t.Fatal("prefetch against a failing upstream reported success")
 	}
 	if m, state := r.get(k); state != 1 || len(m.Answer) != 1 {
@@ -644,7 +644,7 @@ func TestFailedRefreshKeepsStaleAnswer(t *testing.T) {
 	s.Lock()
 	s.items[k].Value.(*entry).expires = time.Now().Add(-time.Second)
 	s.Unlock()
-	if _, err := r.resolve(context.Background(), k, q, false); err == nil {
+	if _, _, err := r.resolve(context.Background(), k, q, false); err == nil {
 		t.Fatal("refresh against a failing upstream reported success")
 	}
 	if m, state := r.get(k); state != 2 || len(m.Answer) != 1 {
@@ -657,7 +657,7 @@ func TestFailedPrefetchWithoutEntryCachesNothing(t *testing.T) {
 	r := New(Options{Upstreams: []string{addr}, CacheBytes: 65536})
 	q := unpack(t, testQuery(t, 1))
 	k := cacheKey(q)
-	if _, err := r.resolve(context.Background(), k, q, true); err == nil {
+	if _, _, err := r.resolve(context.Background(), k, q, true); err == nil {
 		t.Fatal("prefetch against a failing upstream reported success")
 	}
 	if _, state := r.get(k); state != 0 {
@@ -670,7 +670,7 @@ func TestLeaderRechecksCache(t *testing.T) {
 	q := unpack(t, testQuery(t, 1))
 	k := cacheKey(q)
 	r.put(k, answer(q, 60))
-	b, err := r.resolve(context.Background(), k, q, false)
+	b, _, err := r.resolve(context.Background(), k, q, false)
 	if err != nil || len(unpack(t, b).Answer) != 1 {
 		t.Fatal(err)
 	}
