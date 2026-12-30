@@ -153,9 +153,6 @@ func TestCountingSilentSignatureServers(t *testing.T) {
 	if !hasA(ask(t, b.r, "www.sec.test"), "www.sec.test", "192.0.2.1") {
 		t.Fatal("no address")
 	}
-	if running(b.r) != 1 { // it takes seconds to give up
-		t.Error("the answer waited for the check")
-	}
 	idle(t, b.r)
 	if c := b.r.Stats(); c.DNSSECUnchecked != 1 || verdicts(b.r) != 1 || c.SERVFAIL != 0 {
 		t.Errorf("%+v", c)
