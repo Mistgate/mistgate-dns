@@ -325,7 +325,7 @@ In the same run 11 other queries took from 20 ms to 1.06 s the first time and un
 
 ## In Mistgate
 
-**Only in trial builds so far.** This is how the node agent uses it. The owner of a panel switches it on for each node.
+**Only in trial builds so far.** This is how the code on Mistgate's `main` branch uses it. The owner of a panel switches it on for each node.
 
 - **Where it answers:** `192.0.2.53` inside the VPN tunnel, and `192.0.2.54` for those who also want ads blocked. Until the node has received its list, the second one blocks nothing. These addresses are reserved for documentation and lead nowhere on the internet.
 - **Who gets it:** only people whose DNS preset hands out that address.
