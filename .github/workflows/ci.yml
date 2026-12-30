@@ -47,6 +47,17 @@ jobs:
       - name: what Unbound asked
         if: always()
         run: sudo unbound-control -c /etc/unbound/compare.conf stats_noreset | grep -E "total.num.queries=|udpout|tcpout" || true
+  # Only when started by hand: recursion over IPv6 in a closed network, nine cases.
+  ipv6-stand:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: sudo env "PATH=$PATH" bash stand/ipv6/run.sh
   # Only when started by hand: many names, a long time.
   dnssec-names:
     if: github.event_name == 'workflow_dispatch'
