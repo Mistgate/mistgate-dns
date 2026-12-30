@@ -783,6 +783,37 @@ func TestAuditParentAndChildOnOneServer(t *testing.T) {
 	b.bogus("www.co.uk", dns.TypeA, bogusNoSig)
 }
 
+// arpa is served by the root servers themselves: that is found out once.
+func TestAuditZoneOnTheRootServers(t *testing.T) {
+	b := newSignedLab(t)
+	arpa := newSZone(t, "arpa.", "nsec")
+	arpa.add(t, "www.arpa. 300 IN A 192.0.2.1")
+	b.sRoot.zones = append(b.sRoot.zones, arpa)
+	b.root.delegate(t, arpa, b.sRoot.ip)
+	b.secure("www.arpa", dns.TypeA)
+	b.secure("www.arpa", dns.TypeAAAA)
+	b.secure("nope.arpa", dns.TypeA)
+	if log := b.asked(); times(log, "arpa. NS") != 1 {
+		t.Errorf("%v", log)
+	}
+}
+
+// "No such record" about the servers of a zone does not make its parent's servers its own.
+func TestAuditServersDenied(t *testing.T) {
+	b := newSignedLab(t)
+	b.sTest.change(func(q, m *dns.Msg, _ string) {
+		if q.Question[0].Qtype == dns.TypeNS && strings.EqualFold(q.Question[0].Name, "sec.test.") {
+			m.Authoritative, m.Answer, m.Ns, m.Extra = true, nil, b.test.records("test.", dns.TypeSOA), nil
+		}
+	})
+	if got := b.audit("www.sec.test", dns.TypeA); got.status == secSecure {
+		t.Fatal("the servers of sec.test were found without an answer")
+	}
+	b.sTest.change(nil)
+	b.now = b.now.Add(2 * time.Minute) // a bogus zone is remembered for a minute
+	b.secure("www.sec.test", dns.TypeA)
+}
+
 func TestAuditCNAME(t *testing.T) {
 	b := newSignedLab(t)
 	b.insecure("alias.sec.test", dns.TypeA)  // signed, then unsigned
@@ -879,13 +910,25 @@ func TestAuditOneBadServer(t *testing.T) {
 	b.sSec2.change(nil)
 	order()
 	b.secure("www.sec.test", dns.TypeA)
-	// The second question fails: nothing is proven either way.
-	b.sSec.change(bad)
+	// No other server answers: the first is asked again, over TCP.
+	b.sSec.change(udp)
 	b.sSec2.change(func(_, m *dns.Msg, _ string) { m.Rcode, m.Answer, m.Ns = dns.RcodeServerFailure, nil, nil })
 	order()
-	b.secure("sec.test", dns.TypeDNSKEY)
+	b.secure("www.sec.test", dns.TypeA)
+	b.sSec.change(bad)
+	order()
+	b.bogus("www.sec.test", dns.TypeA, bogusSignature)
+	// The second question fails everywhere: nothing is proven either way.
+	b.sSec.change(func(_, m *dns.Msg, network string) {
+		spoil(m, dns.TypeA)
+		if network == "tcp" && len(m.Question) > 0 && m.Question[0].Qtype == dns.TypeA {
+			m.Rcode, m.Answer, m.Ns = dns.RcodeServerFailure, nil, nil
+		}
+	})
+	order()
 	b.unchecked("www.sec.test", dns.TypeA, whyNoAnswer)
-	// Unless a third server answers.
+	// A third server is asked before the first.
+	b.sSec.change(bad)
 	third := &sserver{t: t, ip: b.l.reserve(), zones: []*szone{b.sec}}
 	third.addr = b.l.serveAt(third.ip, third)
 	b.test.add(t, "sec.test. 300 IN NS ns9.sec.test.", "ns9.sec.test. 300 IN A "+third.ip)

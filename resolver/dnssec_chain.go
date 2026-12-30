@@ -404,10 +404,7 @@ func (a *audit) question(zone, name string, qtype uint16, judge func(*dns.Msg) s
 		return out
 	}
 	others := slices.DeleteFunc(a.w.rc.order(servers), func(s netip.AddrPort) bool { return s == answered })
-	if len(others) == 0 {
-		others = append(others, answered)
-	}
-	for _, s := range others {
+	for _, s := range append(others, answered) { // itself last: over TCP it may tell the truth
 		if err = a.count(qtype); err != nil {
 			break
 		}
@@ -473,7 +470,14 @@ func (a *audit) serversOf(zone string) (string, []netip.AddrPort, error) {
 		}
 		ns, child := referral(resp, from, zone)
 		if len(ns) == 0 {
-			if d := a.w.rc.closest(from); d != nil && strings.EqualFold(d.zone, from) && hasQType(resp.Answer, zone, dns.TypeNS) {
+			d := a.w.rc.closest(from)
+			if from == "." { // the root is no delegation, and arpa is served there too
+				d = &delegation{zone: from, expires: delegationNow().Add(time.Hour)}
+				for _, s := range a.w.rc.roots {
+					d.addrs = append(d.addrs, s.Addr())
+				}
+			}
+			if d != nil && strings.EqualFold(d.zone, from) && hasQType(resp.Answer, zone, dns.TypeNS) {
 				d.zone = zone // the child is served here too: remember it, or every question would ask for this first
 				a.w.rc.store(d)
 				from = zone

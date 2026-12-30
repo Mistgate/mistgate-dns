@@ -8,7 +8,10 @@ on:
     inputs:
       names:
         description: How many names of the Tranco list to compare with Unbound, at most 10000
-        default: "10000"
+        default: "1000"
+      prefix:
+        description: What to put before each name, such as "www." (the list has bare domains, which have no CNAME)
+        default: ""
 permissions:
   contents: read
 jobs:
@@ -56,14 +59,18 @@ jobs:
       - run: sh .github/scripts/unbound.sh
       - run: |
           curl -fsSL -o "$RUNNER_TEMP/top.zip" https://tranco-list.eu/top-1m.csv.zip
-          unzip -p "$RUNNER_TEMP/top.zip" | head -n "$COUNT" > "$RUNNER_TEMP/names.csv"
+          unzip -p "$RUNNER_TEMP/top.zip" | head -n "$COUNT" | sed "s/,/,$PREFIX/" > "$RUNNER_TEMP/names.csv"
         env:
           COUNT: ${{ inputs.names }}
+          PREFIX: ${{ inputs.prefix }}
       - run: go test -count=1 -timeout 60m -run TestLiveDNSSEC -v ./resolver
         env:
           RESOLVER_LIVE: "1"
           RESOLVER_UNBOUND: 127.0.0.1:5353
           RESOLVER_NAMES: ${{ runner.temp }}/names.csv
+      - name: what Unbound asked
+        if: always()
+        run: sudo unbound-control -c /etc/unbound/compare.conf stats_noreset | grep -E "total.num.queries=|udpout|tcpout" || true
   vuln:
     runs-on: ubuntu-latest
     steps:
