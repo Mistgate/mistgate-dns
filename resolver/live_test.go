@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -240,38 +241,116 @@ func stricterThanUnbound(addr, name string) string {
 	return ""
 }
 
+// link is one name of a chain of CNAMEs, and what the audit says of that name alone.
+type link struct {
+	name string
+	verdict
+}
+
+// links walks the chain of name as an audit does.
+func links(r *Resolver, name string, qtype uint16) []link {
+	var out []link
+	for range maxCNAMEs + 1 {
+		ctx, cancel := context.WithTimeout(context.Background(), recursionBudget)
+		a := &audit{w: &walker{r: r, rc: r.aud.rec, ctx: ctx, left: maxUpstreamQueries}, v: newValidation(ctx, auditNow()),
+			chain: maxChainQueries}
+		s := a.one(name, qtype)
+		cancel()
+		out = append(out, link{name, s.verdict})
+		if s.next == "" {
+			break
+		}
+		name = strings.ToLower(dns.Fqdn(s.next))
+	}
+	return out
+}
+
 // leadsElsewhere finds the reason why got is not what Unbound says of a name whose CNAMEs change from one question to
-// the next (www.paypal.com goes to a signed and to an unsigned network in turn): a target that Unbound was not given, and
-// that is got to both. Nothing: there is no such target.
-func leadsElsewhere(r *Resolver, addr, name string, qtype uint16, got secStatus) string {
-	end := func(m *dns.Msg) string {
-		at := name
-		for range maxCNAMEs {
-			next := findCNAME(m.Answer, at)
-			if next == "" {
-				break
-			}
-			at = next
-		}
-		return at
-	}
-	_, theirs, ok := askUnbound(addr, name, qtype)
+// the next (www.paypal.com goes to a signed and to an unsigned network in turn): a chain that ends elsewhere than that
+// of Unbound, that makes got, and of which Unbound says the same link by link. Nothing: there is no such chain. The
+// chains it has seen are for the log.
+func leadsElsewhere(r *Resolver, addr, name string, qtype uint16, got secStatus) (why string, seen []string) {
+	_, m, ok := askUnbound(addr, name, qtype)
 	if !ok {
-		return ""
+		return "", nil
 	}
+	theirs := name
+	for range maxCNAMEs {
+		next := findCNAME(m.Answer, theirs)
+		if next == "" {
+			break
+		}
+		theirs = next
+	}
+	seen = append(seen, "Unbound ends at "+theirs)
 	for range 8 {
-		q := new(dns.Msg)
-		q.SetQuestion(name, qtype)
-		m, err := r.recurse(context.Background(), q)
-		if err != nil || strings.EqualFold(end(m), end(theirs)) {
-			continue
+		ours := links(r, name, qtype)
+		all, agree, text := ours[0].verdict, true, ""
+		for i, l := range ours {
+			about := dns.TypeCNAME // of a link on the way only itself, not what is behind it
+			if i == len(ours)-1 {
+				about = qtype
+			}
+			want, _, ok := askUnbound(addr, l.name, about)
+			agree = agree && ok && want == l.status
+			all = worse(all, l.verdict)
+			text += fmt.Sprintf(" %s %s (Unbound: %s)", l.name, statusWords[l.status], statusWords[want])
 		}
-		to := end(m)
-		if want, _, ok := askUnbound(addr, to, qtype); ok && want == got && r.audit(context.Background(), to, qtype).status == got {
-			return fmt.Sprintf("leads to %s here, to %s there", to, end(theirs))
+		if !slices.Contains(seen, text) {
+			seen = append(seen, text)
+		}
+		if end := ours[len(ours)-1].name; agree && all.status == got && !strings.EqualFold(end, theirs) {
+			return fmt.Sprintf("leads to %s here, to %s there", end, theirs), seen
 		}
 	}
-	return ""
+	return "", seen
+}
+
+var statusWords = [...]string{secUnchecked: "unchecked", secSecure: "secure", secInsecure: "insecure", secBogus: "bogus"}
+
+// A difference is explained by another chain only when Unbound agrees with every link of it.
+func TestLeadsElsewhere(t *testing.T) {
+	b := newSignedLab(t)
+	b.sec.add(t, "swap.sec.test. 300 IN CNAME www.plain.test.")
+	type says struct {
+		to     string
+		secure bool
+	}
+	for _, c := range []struct {
+		what, name string
+		got        secStatus
+		unbound    map[string]says
+		explained  bool
+	}{
+		{"another end", "swap.sec.test.", secInsecure, map[string]says{"swap.sec.test. A": {"www.n3.test.", true},
+			"swap.sec.test. CNAME": {"", true}, "www.plain.test. A": {}}, true},
+		{"the same chain", "swap.sec.test.", secInsecure, map[string]says{"swap.sec.test. A": {"www.plain.test.", true},
+			"swap.sec.test. CNAME": {"", true}, "www.plain.test. A": {}}, false},
+		{"no chain at all", "www.sec.test.", secInsecure, map[string]says{"www.sec.test. A": {"", true}}, false},
+		{"the end is signed to Unbound", "swap.sec.test.", secInsecure, map[string]says{"swap.sec.test. A": {"www.n3.test.", true},
+			"swap.sec.test. CNAME": {"", true}, "www.plain.test. A": {"", true}}, false},
+		{"a link on the way is unsigned to Unbound", "swap.sec.test.", secInsecure, map[string]says{
+			"swap.sec.test. A": {"www.n3.test.", true}, "swap.sec.test. CNAME": {}, "www.plain.test. A": {}}, false},
+		{"another end, and a verdict that no chain makes", "tosec.sec.test.", secInsecure, map[string]says{
+			"tosec.sec.test. A": {"www.sec.test.", true}, "tosec.sec.test. CNAME": {"", true}, "www.n3.test. A": {"", true}}, false},
+	} {
+		addr := b.l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+			m := new(dns.Msg)
+			m.SetReply(q)
+			about := q.Question[0]
+			s := c.unbound[about.Name+" "+dns.TypeToString[about.Qtype]]
+			m.AuthenticatedData = s.secure
+			if s.to != "" {
+				rr, _ := dns.NewRR(about.Name + " 300 IN CNAME " + s.to)
+				m.Answer = append(m.Answer, rr)
+			}
+			w.WriteMsg(m)
+		}))
+		why, seen := leadsElsewhere(b.r, addr, c.name, dns.TypeA, c.got)
+		if (why != "") != c.explained {
+			t.Errorf("%s: %q, %v", c.what, why, seen)
+		}
+	}
 }
 
 // TestLiveDNSSEC compares the verdicts of the audit with those of a validating Unbound at RESOLVER_UNBOUND (host:port).
@@ -281,7 +360,6 @@ func TestLiveDNSSEC(t *testing.T) {
 	if os.Getenv("RESOLVER_LIVE") == "" || unbound == "" {
 		t.Skip("set RESOLVER_LIVE=1 on a clean network and RESOLVER_UNBOUND to a validating Unbound")
 	}
-	words := [...]string{secUnchecked: "unchecked", secSecure: "secure", secInsecure: "insecure", secBogus: "bogus"}
 	names := liveNames(t)
 	var queries atomic.Int32 // each is asked over a socket of its own
 	opts := Options{CacheBytes: 1 << 20, Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -336,11 +414,11 @@ func TestLiveDNSSEC(t *testing.T) {
 				return
 			}
 			if got.status == want {
-				count(words[want])
+				count(statusWords[want])
 				return
 			}
 		}
-		why := leadsElsewhere(r, unbound, name, qtype, got.status)
+		why, chains := leadsElsewhere(r, unbound, name, qtype, got.status)
 		if why == "" && got.status == secInsecure {
 			why = stricterThanUnbound(unbound, name)
 		}
@@ -350,6 +428,7 @@ func TestLiveDNSSEC(t *testing.T) {
 			return
 		}
 		count("different")
+		t.Logf("%s %s, chains seen:\n%s", name, dns.TypeToString[qtype], strings.Join(chains, "\n"))
 		for _, about := range []uint16{qtype, dns.TypeDS, dns.TypeDNSKEY, dns.TypeSOA} {
 			q := new(dns.Msg)
 			q.SetQuestion(name, about)
@@ -358,8 +437,8 @@ func TestLiveDNSSEC(t *testing.T) {
 			m, _, err := (&dns.Client{Net: "tcp", Timeout: 15 * time.Second}).Exchange(q, unbound)
 			t.Log(m, err)
 		}
-		t.Errorf("%s %s: %s (reason %d), Unbound says %s", name, dns.TypeToString[qtype], words[got.status], got.reason,
-			words[want])
+		t.Errorf("%s %s: %s (reason %d), Unbound says %s", name, dns.TypeToString[qtype], statusWords[got.status], got.reason,
+			statusWords[want])
 	}
 	queue := make(chan string)
 	var wg sync.WaitGroup
