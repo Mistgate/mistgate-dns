@@ -247,7 +247,7 @@ type link struct {
 	verdict
 }
 
-// links walks the chain of name as an audit does.
+// links walks the chain of name as an audit does. One that is too long ends in a link that could not be checked.
 func links(r *Resolver, name string, qtype uint16) []link {
 	var out []link
 	for range maxCNAMEs + 1 {
@@ -258,11 +258,11 @@ func links(r *Resolver, name string, qtype uint16) []link {
 		cancel()
 		out = append(out, link{name, s.verdict})
 		if s.next == "" {
-			break
+			return out
 		}
 		name = strings.ToLower(dns.Fqdn(s.next))
 	}
-	return out
+	return append(out, link{name, unchecked(whyLimit)})
 }
 
 // leadsElsewhere finds the reason why got is not what Unbound says of a name whose CNAMEs change from one question to
@@ -311,7 +311,8 @@ var statusWords = [...]string{secUnchecked: "unchecked", secSecure: "secure", se
 // A difference is explained by another chain only when Unbound agrees with every link of it.
 func TestLeadsElsewhere(t *testing.T) {
 	b := newSignedLab(t)
-	b.sec.add(t, "swap.sec.test. 300 IN CNAME www.plain.test.")
+	b.sec.add(t, "swap.sec.test. 300 IN CNAME www.plain.test.", "loop.sec.test. 300 IN CNAME pool.sec.test.",
+		"pool.sec.test. 300 IN CNAME loop.sec.test.")
 	type says struct {
 		to     string
 		secure bool
@@ -333,6 +334,8 @@ func TestLeadsElsewhere(t *testing.T) {
 			"swap.sec.test. A": {"www.n3.test.", true}, "swap.sec.test. CNAME": {}, "www.plain.test. A": {}}, false},
 		{"another end, and a verdict that no chain makes", "tosec.sec.test.", secInsecure, map[string]says{
 			"tosec.sec.test. A": {"www.sec.test.", true}, "tosec.sec.test. CNAME": {"", true}, "www.n3.test. A": {"", true}}, false},
+		{"a chain without an end", "loop.sec.test.", secSecure, map[string]says{"loop.sec.test. A": {"www.n3.test.", true},
+			"loop.sec.test. CNAME": {"", true}, "pool.sec.test. CNAME": {"", true}, "pool.sec.test. A": {"", true}}, false},
 	} {
 		addr := b.l.serve(dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 			m := new(dns.Msg)
