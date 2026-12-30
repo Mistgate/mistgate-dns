@@ -23,7 +23,7 @@
 
 Proje genç ve henüz v1 öncesinde: API her sürümde değişebilir.
 
-- **Mistgate sürümlerinde:** henüz yayımlanmış hiçbir sürüm bunu insanlara sunmuyor. v0.2.4-dev.2'den beri düğüm ajanının bir parçası, ancak kapalı ve panelde bunu açıp kapatan bir anahtar yok. Anahtarın v0.2.4-dev.3'te gelmesi planlanıyor.
+- **Mistgate sürümlerinde:** yalnızca deneme sürümlerinde var, v0.2.4-dev.3'ten itibaren. Panelin sahibi açana kadar her düğümde kapalıdır. v0.2.4 dahil kararlı sürümlerde yoktur.
 - **Kontrol edilenler:** her değişiklikte çalışan otomatik testler ve bir GitHub runner'ından gerçek adların sorgulanması. Bkz. [Testler](#testler).
 - **Kontrol edilmeyenler:** bkz. [Neler yapmaz](#neler-yapmaz). Bağımsız bir güvenlik incelemesi yapılmadı.
 
@@ -325,11 +325,11 @@ Aynı çalıştırmada başka 11 sorgu ilk seferde 20 ms ile 1,06 s arasında, �
 
 ## Mistgate içinde
 
-**Henüz yayımlanmadı.** Mistgate'in `main` dalındaki kod onu şöyle kullanıyor. Panelin sahibi onu her düğüm için ayrı ayrı açacak.
+**Şimdilik yalnızca deneme sürümlerinde.** Mistgate'in `main` dalındaki kod onu şöyle kullanıyor. Panelin sahibi onu her düğüm için ayrı ayrı açar.
 
 - **Nerede yanıt verir:** VPN tünelinin içinde `192.0.2.53`, reklamların da engellenmesini isteyenler için `192.0.2.54`. Engelleme listesi düğüme ulaşana kadar ikinci adres hiçbir şeyi engellemez. Bu adresler belgeler için ayrılmıştır ve internette hiçbir yere çıkmaz.
-- **Onu kim alır:** yalnızca DNS ön ayarı bu adresi veren kişiler.
-- **Yedek sunucular:** HTTPS üzerinden Quad9 ve Cloudflare, sonra sunucunun kendi DNS'i. Bu sonuncuya şifresiz sorulur ve o, sahte yanıt verebilir.
+- **Açıkken onu kim alır:** uygulamalarının DNS'i olarak, DNS ön ayarı bu adresi verenler, adresi elle girenler ve deneysel DNS tünelini kullananlar. Uygulamaların düğüme adres yerine ilettiği adları da düğümdeki herkes için çözer.
+- **Yedek sunucular:** HTTPS üzerinden Quad9 ve Cloudflare, sonra aynı ikisi şifresiz, sonra sunucunun kendi DNS'i. Bu sonuncuya da şifresiz sorulur ve o, sahte yanıt verebilir.
 - **Panelde düğüm için ayarlanan DNS sunucuları** özyinelemenin ve yedek sunucuların yerini alır (`Upstreams`): düğümün kendisinin yanıtlamadığı her sorgu onlara gider. Adreste 853 numaralı port (DNS over TLS) yoksa onlara şifresiz sorulur.
 - **Sonradan kapatılırsa:** çözümleyicinin adresinin insanların aboneliklerinde zaten yer alma olasılığı varsa, düğüm yanıt vermeyi sürdürür, ama hiçbir şeyi engellemez ve yalnızca iletir. Adlar o zaman panelde ayarlanan sunuculara, yoksa Quad9 ve Cloudflare'a gider: HTTPS üzerinden, o çalışmazsa şifresiz. Sunucunun kendi DNS'i en sonda gelir ve ona her zaman şifresiz sorulur.
 - **Önbellek:** sunucu belleğinin 1/32'si, 8 ile 64 MiB arası.
