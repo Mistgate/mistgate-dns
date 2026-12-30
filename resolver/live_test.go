@@ -240,6 +240,40 @@ func stricterThanUnbound(addr, name string) string {
 	return ""
 }
 
+// leadsElsewhere finds the reason why got is not what Unbound says of a name whose CNAMEs change from one question to
+// the next (www.paypal.com goes to a signed and to an unsigned network in turn): a target that Unbound was not given, and
+// that is got to both. Nothing: there is no such target.
+func leadsElsewhere(r *Resolver, addr, name string, qtype uint16, got secStatus) string {
+	end := func(m *dns.Msg) string {
+		at := name
+		for range maxCNAMEs {
+			next := findCNAME(m.Answer, at)
+			if next == "" {
+				break
+			}
+			at = next
+		}
+		return at
+	}
+	_, theirs, ok := askUnbound(addr, name, qtype)
+	if !ok {
+		return ""
+	}
+	for range 8 {
+		q := new(dns.Msg)
+		q.SetQuestion(name, qtype)
+		m, err := r.recurse(context.Background(), q)
+		if err != nil || strings.EqualFold(end(m), end(theirs)) {
+			continue
+		}
+		to := end(m)
+		if want, _, ok := askUnbound(addr, to, qtype); ok && want == got && r.audit(context.Background(), to, qtype).status == got {
+			return fmt.Sprintf("leads to %s here, to %s there", to, end(theirs))
+		}
+	}
+	return ""
+}
+
 // TestLiveDNSSEC compares the verdicts of the audit with those of a validating Unbound at RESOLVER_UNBOUND (host:port).
 // A difference that we cannot explain fails it. What we could not check is counted apart.
 func TestLiveDNSSEC(t *testing.T) {
@@ -306,12 +340,14 @@ func TestLiveDNSSEC(t *testing.T) {
 				return
 			}
 		}
-		if got.status == secInsecure {
-			if why := stricterThanUnbound(unbound, name); why != "" {
-				count("explained")
-				t.Logf("explained %-44s %-6s %s", name, dns.TypeToString[qtype], why)
-				return
-			}
+		why := leadsElsewhere(r, unbound, name, qtype, got.status)
+		if why == "" && got.status == secInsecure {
+			why = stricterThanUnbound(unbound, name)
+		}
+		if why != "" {
+			count("explained")
+			t.Logf("explained %-44s %-6s %s", name, dns.TypeToString[qtype], why)
+			return
 		}
 		count("different")
 		for _, about := range []uint16{qtype, dns.TypeDS, dns.TypeDNSKEY, dns.TypeSOA} {
