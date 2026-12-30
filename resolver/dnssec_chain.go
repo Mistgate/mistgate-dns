@@ -65,7 +65,7 @@ type audit struct {
 	w       *walker
 	v       *validation
 	chain   int      // DS and DNSKEY questions left
-	used    []string // names whose part of the chain came from memory
+	used    []string // names whose part of the chain came from memory and is more than a minute old
 	refused bool     // memory already knew a zone to be bogus
 	again   bool     // the second reading, after the names in used were forgotten
 }
@@ -77,6 +77,7 @@ type step struct {
 	keys []dns.RR // the keys of zone
 	done bool     // there is nothing further down: no such name, or a DNAME
 	once bool     // not to be remembered
+	old  bool     // from memory, and more than a minute old
 	next string   // where a CNAME or DNAME leads
 }
 
@@ -118,13 +119,17 @@ func (r *Resolver) audit(ctx context.Context, name string, qtype uint16) verdict
 }
 
 // follow checks name and every name its CNAMEs lead to. One bogus link makes the chain bogus; then unchecked, insecure
-// and secure count in that order.
+// and secure count in that order. But once a link is insecure, not being able to check a later one makes it no worse:
+// whoever is on the path could have changed where the unsigned CNAME leads.
 func (a *audit) follow(name string, qtype uint16) verdict {
 	out := verdict{status: secSecure, ttl: uint32(keepKeys / time.Second)}
 	seen := map[string]bool{}
 	for range maxCNAMEs + 1 {
 		seen[name] = true
 		s := a.one(name, qtype)
+		if out.status == secInsecure && s.status == secUnchecked {
+			return out
+		}
 		out = worse(out, s.verdict)
 		if s.next == "" || out.status == secBogus {
 			return out
@@ -134,6 +139,9 @@ func (a *audit) follow(name string, qtype uint16) verdict {
 			break
 		}
 		name = next
+	}
+	if out.status == secInsecure {
+		return out
 	}
 	return worse(out, unchecked(whyLimit))
 }
@@ -161,11 +169,7 @@ func (a *audit) one(name string, qtype uint16) step {
 	case at.done:
 		return at
 	case at.status == secInsecure:
-		next, err := a.unsigned(name, qtype)
-		if err != nil {
-			return a.failed(err)
-		}
-		return step{verdict: at.verdict, next: next}
+		return step{verdict: at.verdict, next: a.unsigned(name, qtype)}
 	case at.status != secSecure:
 		return at
 	}
@@ -175,17 +179,14 @@ func (a *audit) one(name string, qtype uint16) step {
 }
 
 // unsigned follows a name below an unsigned delegation as people's lookups do, only to see where a CNAME or DNAME
-// leads: its target may be in a signed zone.
-func (a *audit) unsigned(name string, qtype uint16) (next string, err error) {
+// leads: its target may be in a signed zone. Without an answer it leads nowhere.
+func (a *audit) unsigned(name string, qtype uint16) string {
 	a.borrow(name)
 	m, err := a.w.iterate(name, qtype, dns.ClassINET, 0)
-	if err != nil {
-		return "", err
+	if err != nil || qtype == dns.TypeCNAME || hasQType(m.Answer, name, qtype) {
+		return ""
 	}
-	if qtype == dns.TypeCNAME || hasQType(m.Answer, name, qtype) {
-		return "", nil
-	}
-	return findCNAME(m.Answer, name), nil
+	return findCNAME(m.Answer, name)
 }
 
 // descend walks from the root to the signed zone that holds name, one label at a time: every name on the way is asked
@@ -213,7 +214,7 @@ func (a *audit) zone(at step, c, name string) step {
 	case ok:
 		if s.status == secBogus {
 			a.refused = true
-		} else {
+		} else if s.old {
 			a.used = append(a.used, c)
 		}
 		if s.status == secSecure && s.zone == "" { // no cut: c belongs to the zone above
@@ -231,10 +232,13 @@ func (a *audit) zone(at step, c, name string) step {
 	}
 	// Bogus by keys from memory may only mean that the keys are old: the second reading decides.
 	old := s.status == secBogus && len(a.used) > 0 && !a.again
-	if !s.done && !s.once && !old && s.status != secUnchecked {
+	if !s.done && !s.once && !old && (s.status != secUnchecked || s.why == whyRootKey) {
 		kept := s
 		if kept.zone != c { // no cut: the keys are those of the zone above
 			kept.zone, kept.keys = "", nil
+		}
+		if kept.status != secSecure {
+			kept.keys = nil // nobody needs them, and a bogus answer may bring many
 		}
 		a.w.r.aud.keys.put(c, kept)
 	}
@@ -295,27 +299,23 @@ func (a *audit) cut(at step, c, name string, m *dns.Msg) step {
 		}
 		return a.keysOf(c, ans, set.ttl)
 	}
-	// No such name, a delegation or none, or a name without a DS set that is neither: the proof says which, and it need
-	// not agree with the response code (an empty non-terminal is sometimes answered with NXDOMAIN).
-	asks := []func(absence) secStatus{
-		func(p absence) secStatus { return p.delegation(c) },
-		func(p absence) secStatus { return p.noData(c, dns.TypeDS) },
-	}
+	// No such name, or a delegation or none: the proof says which, and it need not agree with the response code (an empty
+	// non-terminal is sometimes answered with NXDOMAIN).
+	asks := []func(absence) secStatus{func(p absence) secStatus { return p.delegation(c) }}
 	nx := m.Rcode == dns.RcodeNameError
 	if nx {
 		asks = slices.Insert(asks, 0, func(p absence) secStatus { return p.noName(c) })
 	}
-	out, held := a.absent(at, proofs, asks...)
+	out, held := a.absent(at, proofs, nx || len(recordsOf(proofs, at.zone, dns.TypeSOA)) > 0, asks...) // a referral has no SOA
 	stay.verdict = out
 	stay.done = nx && held == 0
-	stay.once = held == len(asks)-1
 	return stay
 }
 
 // absent reads the proofs of a response once, however much is asked of them, and returns what the first question that
 // they answer says, and which one that was; the first one stands for no answer at all.
-func (a *audit) absent(at step, proofs []dns.RR, asks ...func(absence) secStatus) (verdict, int) {
-	proof, read := a.v.read(at.zone, at.keys, proofs, true)
+func (a *audit) absent(at step, proofs []dns.RR, soa bool, asks ...func(absence) secStatus) (verdict, int) {
+	proof, read := a.v.read(at.zone, at.keys, proofs, soa)
 	if proof == nil {
 		return read, 0
 	}
@@ -354,7 +354,7 @@ func (a *audit) answer(at step, name string, qtype uint16, m *dns.Msg) step {
 	} else if ns, _ := referral(m, at.zone, name); len(ns) > 0 { // the walk found no cut here
 		return step{verdict: unchecked(whyNoAnswer)}
 	}
-	out, _ := a.absent(at, proofs, asks...)
+	out, _ := a.absent(at, proofs, true, asks...)
 	return step{verdict: out}
 }
 
@@ -376,7 +376,7 @@ func redirect(ans []dns.RR) (*dns.DNAME, bool) {
 }
 
 // question asks the servers of zone and judges the answer. A bogus one is asked for once more, over TCP and of another
-// server of the zone: a forged datagram or one server that lags behind is not a broken zone.
+// server of the zone, the first that answers: a forged datagram or one server that lags behind is not a broken zone.
 func (a *audit) question(zone, name string, qtype uint16, judge func(*dns.Msg) step) step {
 	from, servers, err := a.serversOf(zone)
 	if err == nil {
@@ -403,20 +403,23 @@ func (a *audit) question(zone, name string, qtype uint16, judge func(*dns.Msg) s
 	if out.status != secBogus {
 		return out
 	}
-	other := answered
-	for _, s := range servers {
-		if s != answered {
-			other = s
+	others := slices.DeleteFunc(a.w.rc.order(servers), func(s netip.AddrPort) bool { return s == answered })
+	if len(others) == 0 {
+		others = append(others, answered)
+	}
+	for _, s := range others {
+		if err = a.count(qtype); err != nil {
 			break
 		}
-	}
-	if err = a.count(qtype); err == nil {
 		a.w.do = true
-		m, err = a.w.overTCP(other, name, qtype, dns.ClassINET)
+		m, err = a.w.overTCP(s, name, qtype, dns.ClassINET)
 		a.w.do = false
-	}
-	if err == nil && m.Rcode != dns.RcodeSuccess && m.Rcode != dns.RcodeNameError {
-		err = &serverRcode{rcode: m.Rcode}
+		if err == nil && m.Rcode != dns.RcodeSuccess && m.Rcode != dns.RcodeNameError {
+			err = &serverRcode{rcode: m.Rcode}
+		}
+		if err == nil || errors.Is(err, errBudget) || a.w.ctx.Err() != nil {
+			break
+		}
 	}
 	if err != nil {
 		return a.failed(err)
@@ -470,6 +473,11 @@ func (a *audit) serversOf(zone string) (string, []netip.AddrPort, error) {
 		}
 		ns, child := referral(resp, from, zone)
 		if len(ns) == 0 {
+			if d := a.w.rc.closest(from); d != nil && strings.EqualFold(d.zone, from) && hasQType(resp.Answer, zone, dns.TypeNS) {
+				d.zone = zone // the child is served here too: remember it, or every question would ask for this first
+				a.w.rc.store(d)
+				from = zone
+			}
 			break
 		}
 		if servers, err = a.w.delegate(from, child, ns, resp, 0); err != nil {
@@ -538,7 +546,7 @@ func sigsFor(section []dns.RR, owner string, covered uint16) []*dns.RRSIG {
 
 // keyMemory remembers per name what the chain found there: the keys of a signed zone, an unsigned delegation, no cut, or
 // for a short while a bogus zone. It is bounded in bytes, least recently used first out. What could not be checked is
-// not remembered.
+// not remembered, but for a root whose key we do not know.
 type keyMemory struct {
 	mu     sync.Mutex
 	items  map[string]*list.Element
@@ -550,6 +558,7 @@ type keyMemory struct {
 type keyEntry struct {
 	name  string
 	step  step
+	since time.Time
 	until time.Time
 	size  int
 }
@@ -565,6 +574,7 @@ func (k *keyMemory) get(ctx context.Context, name string) (s step, ok bool, done
 				k.lru.MoveToFront(e)
 				s = v.step
 				s.ttl = min(s.ttl, uint32(left/time.Second))
+				s.old = auditNow().Sub(v.since) >= keepBogus
 				k.mu.Unlock()
 				return s, true, nil
 			}
@@ -591,10 +601,11 @@ func (k *keyMemory) get(ctx context.Context, name string) (s step, ok bool, done
 	}
 }
 
-// put remembers s for as long as its records and signatures allow, a day at most; a bogus zone for a minute.
+// put remembers s for as long as its records and signatures allow, a day at most; a bogus zone, or a root whose key we do
+// not know, for a minute.
 func (k *keyMemory) put(name string, s step) {
 	life := min(time.Duration(s.ttl)*time.Second, keepKeys)
-	if s.status == secBogus {
+	if s.status == secBogus || s.why == whyRootKey {
 		life = keepBogus
 	}
 	if life <= 0 {
@@ -613,7 +624,7 @@ func (k *keyMemory) put(name string, s step) {
 	if size > keyMemoryBytes {
 		return
 	}
-	k.items[name] = k.lru.PushFront(&keyEntry{name: name, step: s, until: auditNow().Add(life), size: size})
+	k.items[name] = k.lru.PushFront(&keyEntry{name: name, step: s, since: auditNow(), until: auditNow().Add(life), size: size})
 	k.size += size
 	for k.size > keyMemoryBytes {
 		k.drop(k.lru.Back())
